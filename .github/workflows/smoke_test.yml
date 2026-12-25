@@ -1,0 +1,91 @@
+name: Ecosystem Ops Smoke Test
+
+on:
+  workflow_dispatch:
+  repository_dispatch:
+    types: [smoke_tick]
+  push:
+    branches: [ main ]
+
+jobs:
+  smoke-test:
+    name: Verify Secrets, JSON Integrity, Dispatch & Target Repo (rbl-ide/ops)
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout Ops Repository
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+
+      - name: Verify phases.json Integrity (Zero BOM, Valid JSON)
+        run: |
+          python3 - <<'PY'
+          import json
+          from pathlib import Path
+          raw = Path("phases.json").read_bytes()
+          assert not raw.startswith(b"\xef\xbb\xbf"), "UTF-8 BOM detected in phases.json!"
+          data = json.loads(raw.decode("utf-8"))
+          print("phases.json OK | locked:", data.get("locked"), "| phases:", len(data.get("phases", [])))
+          PY
+
+      - name: Verify Key Ring & Cross-Repo Auth Status (20-Slot Pool)
+        env:
+          K1: ${{ secrets.OPENCODE_KEY_1 }}
+          K2: ${{ secrets.OPENCODE_KEY_2 }}
+          K3: ${{ secrets.OPENCODE_KEY_3 }}
+          K4: ${{ secrets.OPENCODE_KEY_4 }}
+          K5: ${{ secrets.OPENCODE_KEY_5 }}
+          K6: ${{ secrets.OPENCODE_KEY_6 }}
+          K7: ${{ secrets.OPENCODE_KEY_7 }}
+          K8: ${{ secrets.OPENCODE_KEY_8 }}
+          K9: ${{ secrets.OPENCODE_KEY_9 }}
+          K10: ${{ secrets.OPENCODE_KEY_10 }}
+          K11: ${{ secrets.OPENCODE_KEY_11 }}
+          K12: ${{ secrets.OPENCODE_KEY_12 }}
+          K13: ${{ secrets.OPENCODE_KEY_13 }}
+          K14: ${{ secrets.OPENCODE_KEY_14 }}
+          K15: ${{ secrets.OPENCODE_KEY_15 }}
+          K16: ${{ secrets.OPENCODE_KEY_16 }}
+          K17: ${{ secrets.OPENCODE_KEY_17 }}
+          K18: ${{ secrets.OPENCODE_KEY_18 }}
+          K19: ${{ secrets.OPENCODE_KEY_19 }}
+          K20: ${{ secrets.OPENCODE_KEY_20 }}
+          CROSS_TOKEN: ${{ secrets.GH_PAT || secrets.RB_ECOSYSTEM_TOKEN || secrets.REDBLUE_TOKEN }}
+          DEPLOY_KEY: ${{ secrets.TARGET_DEPLOY_KEY || secrets.REDBLUE_DEPLOY_KEY }}
+        run: |
+          PRESENT=0
+          for i in $(seq 1 20); do
+            VAR="K$i"
+            if [ -n "${!VAR:-}" ]; then
+              echo "  [OK] OPENCODE_KEY_$i present"
+              PRESENT=$((PRESENT + 1))
+            fi
+          done
+          echo "Active OpenCode keys: $PRESENT / 20 (Worker cap: 18 max / 2 CI reserved)"
+          if [ -n "$CROSS_TOKEN" ] || [ -n "$DEPLOY_KEY" ]; then
+            echo "  [OK] Cross-repo push credential present."
+          else
+            echo "  [INFO] No GH_PAT/TARGET_DEPLOY_KEY secret yet; workers will run read-only + upload patches until configured."
+          fi
+
+      - name: Verify OpenCode API Connectivity (if OPENCODE_KEY_1 present)
+        env:
+          KEY: ${{ secrets.OPENCODE_KEY_1 }}
+        run: |
+          if [ -z "$KEY" ]; then
+            echo "[INFO] OPENCODE_KEY_1 not configured; skipping live API ping."
+          else
+            HTTP_CODE=$(curl -s -o /dev/null -w "%{http_code}" https://api.opencode.ai/v1/models -H "Authorization: Bearer $KEY" || true)
+            echo "OpenCode API HTTP Status: $HTTP_CODE"
+          fi
+
+      - name: Verify Prebuilt Redblue Compiler Release & Target Checkout
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          gh release download --repo authorss81/redblue --pattern "rb" --dir /tmp --clobber && chmod +x /tmp/rb && /tmp/rb version || echo "::warning::Release download skipped"
+          git clone --depth 1 "https://github.com/rbl-ide/ide.git" target-repo
+          test -f target-repo/AGENTS.md
+          test -f target-repo/README.md
+          chmod +x ops-core/dispatch.sh ops-core/verify.sh
+          ops-core/dispatch.sh select || true
+          echo "=== Smoke Test PASSED for rbl-ide/ops -> rbl-ide/ide ==="

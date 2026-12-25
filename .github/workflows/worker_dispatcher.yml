@@ -1,0 +1,86 @@
+name: Autonomous Worker Pool Dispatcher
+
+on:
+  workflow_dispatch:
+    inputs:
+      phase_id:
+        description: "Optional specific phase id for worker 1"
+        required: false
+        default: ""
+  repository_dispatch:
+    types: [worker_tick]
+  schedule:
+    - cron: '15 */4 * * *'
+
+permissions:
+  contents: write
+  actions: write
+
+concurrency:
+  group: rbl-ide-ops-dispatcher
+  cancel-in-progress: false
+
+jobs:
+  dispatch:
+    name: Dispatch Independent Worker Workflows (<= 12)
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    env:
+      GH_TOKEN: ${{ secrets.GH_PAT || secrets.RB_ECOSYSTEM_TOKEN || secrets.REDBLUE_TOKEN || secrets.GITHUB_TOKEN }}
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+
+      - name: Clean Orphans (when 0 workers running) & Dispatch 1..12
+        run: |
+          [ ! -f phases/.stop ] || { echo "phases/.stop present; skipping dispatch."; exit 0; }
+          ACTIVE=$(gh api "repos/$GITHUB_REPOSITORY/actions/workflows/worker.yml/runs?per_page=30" --jq '[.workflow_runs[] | select(.status == "in_progress" or .status == "queued")] | length' 2>/dev/null || echo 0)
+          if [ "${ACTIVE:-0}" -eq 0 ]; then
+            python3 - <<'PY'
+          import json
+          pfile = "phases.json"
+          data = json.load(open(pfile, encoding="utf-8"))
+          changed = False
+          for p in data.get("phases", []):
+              if p.get("status") == "in_progress":
+                  p["status"] = "pending"
+                  p.pop("claimed_by", None)
+                  p.pop("claimed_at", None)
+                  changed = True
+          if changed:
+              data["pending"] = sum(1 for p in data.get("phases", []) if p.get("status") == "pending")
+              open(pfile, "w", encoding="utf-8").write(json.dumps(data, indent=2) + "\n")
+          PY
+            if ! git diff --quiet phases.json; then
+              git config user.name "rbops-bot"
+              git config user.email "rbops-bot@users.noreply.github.com"
+              git add phases.json
+              git commit -m "chore(recover): release orphaned in_progress phases [skip ci]" || true
+              git push origin main || true
+            fi
+          fi
+          PENDING=$(jq '[.phases[] | select(.status == "pending")] | length' phases.json 2>/dev/null || echo 0)
+          [ "${PENDING:-0}" -gt 0 ] || { echo "No pending phases."; exit 0; }
+          NEEDED=12
+          [ "$PENDING" -lt "$NEEDED" ] && NEEDED="$PENDING"
+          OK_CNT=0
+          FAIL_CNT=0
+          for wid in $(seq 1 "$NEEDED"); do
+            if [ "$wid" = "1" ] && [ -n "${{ inputs.phase_id }}" ]; then
+              if gh workflow run worker.yml -f worker_id="$wid" -f key_slot="$wid" -f phase_id="${{ inputs.phase_id }}" -R "$GITHUB_REPOSITORY"; then
+                OK_CNT=$((OK_CNT + 1))
+              else
+                FAIL_CNT=$((FAIL_CNT + 1))
+              fi
+            else
+              if gh workflow run worker.yml -f worker_id="$wid" -f key_slot="$wid" -R "$GITHUB_REPOSITORY"; then
+                OK_CNT=$((OK_CNT + 1))
+              else
+                FAIL_CNT=$((FAIL_CNT + 1))
+              fi
+            fi
+            sleep 1
+          done
+          if [ "$OK_CNT" -eq 0 ] && [ "$FAIL_CNT" -gt 0 ]; then
+            echo "::error::All $FAIL_CNT worker dispatches failed (check GH_PAT Actions: write / workflow scope)." >&2
+            exit 1
+          fi

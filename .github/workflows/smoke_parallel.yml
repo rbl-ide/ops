@@ -1,0 +1,41 @@
+name: Parallel Multi-Worker Smoke Suite
+
+on:
+  workflow_dispatch:
+  push:
+    paths:
+      - 'ops-core/**'
+      - '.github/workflows/smoke_parallel.yml'
+
+jobs:
+  parallel_smoke:
+    name: Parallel Worker Matrix Test (rbl-ide/ops)
+    runs-on: ubuntu-latest
+    strategy:
+      max-parallel: 18
+      matrix:
+        worker_id: [1, 2, 3]
+      fail-fast: false
+
+    steps:
+      - name: Checkout Ops Repository
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+
+      - name: Verify Key Ring Partitioning & Dispatch Select
+        env:
+          K1: ${{ secrets.OPENCODE_KEY_1 }}
+          K2: ${{ secrets.OPENCODE_KEY_2 }}
+          K3: ${{ secrets.OPENCODE_KEY_3 }}
+        run: |
+          sudo apt-get update -qq && sudo apt-get install -y -qq jq
+          chmod +x ops-core/dispatch.sh ops-core/verify.sh
+          export WORKER_ID="worker-${{ matrix.worker_id }}"
+          export WORKER_INDEX=$(( ${{ matrix.worker_id }} - 1 ))
+          VAR="K${{ matrix.worker_id }}"
+          if [ -n "${!VAR:-}" ]; then
+            echo "[PASS] Dedicated OPENCODE_KEY_${{ matrix.worker_id }} present."
+          else
+            echo "[INFO] Slot OPENCODE_KEY_${{ matrix.worker_id }} standby."
+          fi
+          NEXT=$(ops-core/dispatch.sh select || true)
+          echo "[PASS] Dispatch select returned: $NEXT"

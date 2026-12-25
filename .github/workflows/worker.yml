@@ -1,0 +1,883 @@
+name: Autonomous Pipeline Worker
+
+on:
+  schedule:
+    - cron: "0 */2 * * *"
+  workflow_dispatch:
+    inputs:
+      worker_id:
+        description: "Worker slot (1..12)"
+        required: false
+        default: "1"
+      key_slot:
+        description: "OPENCODE_KEY slot (1..20)"
+        required: false
+        default: ""
+      phase_id:
+        description: "Optional specific phase id to execute"
+        required: false
+        default: ""
+      quota_streak:
+        description: "Consecutive quota-exhausted restarts"
+        required: false
+        default: "0"
+
+permissions:
+  contents: write
+  actions: write
+
+concurrency:
+  group: rbl-ide-ops-worker-${{ inputs.worker_id || '1' }}
+  cancel-in-progress: false
+
+jobs:
+  prepare:
+    name: Prepare Single Worker & Queue Preflight
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    outputs:
+      should_run: ${{ steps.preflight.outputs.should_run }}
+      worker_id: ${{ steps.preflight.outputs.worker_id }}
+      key_slot: ${{ steps.preflight.outputs.key_slot }}
+      max_keys: ${{ steps.preflight.outputs.max_keys }}
+      quota_streak: ${{ steps.preflight.outputs.quota_streak }}
+      push_ready: ${{ steps.preflight.outputs.push_ready }}
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+
+      - name: Unblock Resolved [BLOCKED_BY_CORE] Phases & Resolve Key Slot
+        id: preflight
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          K1: ${{ secrets.OPENCODE_KEY_1 }}
+          K2: ${{ secrets.OPENCODE_KEY_2 }}
+          K3: ${{ secrets.OPENCODE_KEY_3 }}
+          K4: ${{ secrets.OPENCODE_KEY_4 }}
+          K5: ${{ secrets.OPENCODE_KEY_5 }}
+          K6: ${{ secrets.OPENCODE_KEY_6 }}
+          K7: ${{ secrets.OPENCODE_KEY_7 }}
+          K8: ${{ secrets.OPENCODE_KEY_8 }}
+          K9: ${{ secrets.OPENCODE_KEY_9 }}
+          K10: ${{ secrets.OPENCODE_KEY_10 }}
+          K11: ${{ secrets.OPENCODE_KEY_11 }}
+          K12: ${{ secrets.OPENCODE_KEY_12 }}
+          K13: ${{ secrets.OPENCODE_KEY_13 }}
+          K14: ${{ secrets.OPENCODE_KEY_14 }}
+          K15: ${{ secrets.OPENCODE_KEY_15 }}
+          K16: ${{ secrets.OPENCODE_KEY_16 }}
+          K17: ${{ secrets.OPENCODE_KEY_17 }}
+          K18: ${{ secrets.OPENCODE_KEY_18 }}
+          K19: ${{ secrets.OPENCODE_KEY_19 }}
+          K20: ${{ secrets.OPENCODE_KEY_20 }}
+          IN_WORKER_ID: ${{ inputs.worker_id || '1' }}
+          IN_KEY_SLOT: ${{ inputs.key_slot }}
+          IN_QUOTA_STREAK: ${{ inputs.quota_streak || '0' }}
+          CROSS_TOKEN: ${{ secrets.GH_PAT || secrets.RB_ECOSYSTEM_TOKEN || secrets.REDBLUE_TOKEN }}
+          DEPLOY_KEY: ${{ secrets.REDBLUE_DEPLOY_KEY || secrets.TARGET_DEPLOY_KEY }}
+        run: |
+          python3 - <<'PY' > /tmp/preflight_out.txt
+          import json, os, subprocess, time
+
+          with open("phases.json", "r", encoding="utf-8") as fh:
+              data = json.load(fh)
+
+          phases = data.get("phases", [])
+          changed = False
+          for p in phases:
+              if p.get("status") != "deferred_upstream":
+                  continue
+              inum = p.get("upstream_issue_number")
+              if not inum:
+                  continue
+              proc = subprocess.run(
+                  ["gh", "api", f"repos/authorss81/rbops/issues/{inum}", "--jq", ".state"],
+                  capture_output=True, text=True
+              )
+              if proc.returncode == 0 and proc.stdout.strip() == "closed":
+                  reopened = int(p.get("reopened_count") or 0)
+                  if reopened >= 2:
+                      p["status"] = "blocked_permanent"
+                  else:
+                      p["status"] = "pending"
+                      p["attempts"] = 0
+                      p["reopened_count"] = reopened + 1
+                  changed = True
+
+          if changed:
+              data["pending"] = sum(1 for p in phases if p.get("status") == "pending")
+              data["completed"] = sum(1 for p in phases if p.get("status") == "completed")
+              with open("phases.json", "w", encoding="utf-8", newline="\n") as fh:
+                  json.dump(data, fh, indent=2)
+                  fh.write("\n")
+
+          locked = bool(data.get("locked", False)) or os.path.exists("phases/.stop")
+          completed = {p["id"] for p in phases if p.get("status") == "completed"}
+          eligible = [
+              p["id"] for p in phases
+              if p.get("status") == "pending"
+              and all(d in completed for d in (p.get("depends_on") or []))
+          ]
+
+          active_slots = [idx for idx in range(1, 21) if os.environ.get(f"K{idx}", "").strip()]
+          max_keys = len(active_slots)
+          wid = max(1, int(os.environ.get("IN_WORKER_ID") or "1"))
+          raw_k = (os.environ.get("IN_KEY_SLOT") or "").strip()
+          kslot = int(raw_k) if raw_k.isdigit() else (active_slots[(int(time.time() // 7200) + wid - 1) % max_keys] if max_keys else 1)
+          if max_keys and kslot not in active_slots:
+              kslot = active_slots[(wid - 1) % max_keys]
+          qstreak = int(os.environ.get("IN_QUOTA_STREAK") or "0")
+
+          push_ready = bool(os.environ.get("CROSS_TOKEN", "").strip() or os.environ.get("DEPLOY_KEY", "").strip())
+          should_run = (not locked) and len(eligible) > 0
+
+          print(f"should_run={'true' if should_run else 'false'}")
+          print(f"worker_id={wid}")
+          print(f"key_slot={kslot}")
+          print(f"max_keys={max_keys}")
+          print(f"quota_streak={qstreak}")
+          print(f"push_ready={'true' if push_ready else 'false'}")
+          PY
+          if ! git diff --quiet phases.json; then
+            git config user.name "rbops-bot"
+            git config user.email "rbops-bot@users.noreply.github.com"
+            git add phases.json
+            git commit -m "chore(unblock): re-queue phases resolved by authorss81/rbops [skip ci]" || true
+            git push origin main || true
+          fi
+          cat /tmp/preflight_out.txt >> "$GITHUB_OUTPUT"
+
+  execute:
+    name: Execute Worker ${{ needs.prepare.outputs.worker_id }} (Key ${{ needs.prepare.outputs.key_slot }})
+    needs: [prepare]
+    if: needs.prepare.outputs.should_run == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 350
+    outputs:
+      quota_hit: ${{ steps.drain.outputs.quota_hit }}
+
+    steps:
+      - name: Checkout Ops Repository
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+
+      - name: Record Job Start Time
+        id: job_timer
+        run: echo "start_epoch=$(date -u +%s)" >> "$GITHUB_OUTPUT"
+
+      - name: Install System Utilities & OpenCode CLI (latest)
+        run: |
+          sudo apt-get update -qq && sudo apt-get install -y -qq jq ripgrep curl
+          curl -fsSL https://opencode.ai/install | bash
+          "$HOME/.opencode/bin/opencode" --version
+          echo "$HOME/.opencode/bin" >> "$GITHUB_PATH"
+
+
+      - name: Configure Global OpenCode Permissions
+        run: |
+          mkdir -p "$HOME/.config/opencode"
+          cat > "$HOME/.config/opencode/opencode.json" <<'JSON'
+          {
+            "$schema": "https://opencode.ai/config.json",
+            "default_agent": "build",
+            "permission": {
+              "external_directory": { "**": "allow" },
+              "bash": "allow",
+              "edit": "allow",
+              "webfetch": "allow"
+            },
+            "agent": {
+              "reviewer": {
+                "mode": "primary",
+                "permission": {
+                  "edit": "deny",
+                  "write": "deny",
+                  "bash": "deny",
+                  "task": "deny",
+                  "webfetch": "deny",
+                  "websearch": "deny",
+                  "external_directory": "deny",
+                  "todowrite": "deny",
+                  "skill": "deny",
+                  "lsp": "deny",
+                  "question": "deny",
+                  "doom_loop": "deny"
+                }
+              }
+            },
+            "provider": {
+              "opencode": {
+                "options": {
+                  "headerTimeout": 60000,
+                  "chunkTimeout": 45000
+                }
+              }
+            }
+          }
+          JSON
+
+      - name: Install Prebuilt Redblue Compiler (`rb`)
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          sudo mkdir -p /usr/local/bin
+          if gh release download --repo authorss81/redblue --pattern "rb" --dir /tmp --clobber 2>/dev/null; then
+            sudo mv /tmp/rb /usr/local/bin/rb
+            sudo chmod +x /usr/local/bin/rb
+            rb version
+          else
+            echo "::warning::Prebuilt 'rb' release asset missing on authorss81/redblue; falling back to cargo build --release"
+            git clone --depth 1 https://github.com/authorss81/redblue.git /tmp/redblue-src
+            cargo build --release --manifest-path /tmp/redblue-src/Cargo.toml --bin rb
+            sudo cp /tmp/redblue-src/target/release/rb /usr/local/bin/rb
+            sudo chmod +x /usr/local/bin/rb
+            rb version
+          fi
+
+      - name: Clone Target Repository Read-Only (rbl-ide/ide)
+        id: target_git
+        run: |
+          git clone --depth 50 "https://github.com/rbl-ide/ide.git" target-repo
+          git -C target-repo config user.name "rbops-bot"
+          git -C target-repo config user.email "rbops-bot@users.noreply.github.com"
+          echo "can_push=${{ needs.prepare.outputs.push_ready }}" >> "$GITHUB_OUTPUT"
+
+      - name: Drain Phase Queue Until Time Budget
+        id: drain
+        if: always() && !cancelled()
+        env:
+          GH_TOKEN: ${{ secrets.GH_PAT || secrets.RB_ECOSYSTEM_TOKEN || secrets.REDBLUE_TOKEN || secrets.GITHUB_TOKEN }}
+          K1: ${{ secrets.OPENCODE_KEY_1 }}
+          K2: ${{ secrets.OPENCODE_KEY_2 }}
+          K3: ${{ secrets.OPENCODE_KEY_3 }}
+          K4: ${{ secrets.OPENCODE_KEY_4 }}
+          K5: ${{ secrets.OPENCODE_KEY_5 }}
+          K6: ${{ secrets.OPENCODE_KEY_6 }}
+          K7: ${{ secrets.OPENCODE_KEY_7 }}
+          K8: ${{ secrets.OPENCODE_KEY_8 }}
+          K9: ${{ secrets.OPENCODE_KEY_9 }}
+          K10: ${{ secrets.OPENCODE_KEY_10 }}
+          K11: ${{ secrets.OPENCODE_KEY_11 }}
+          K12: ${{ secrets.OPENCODE_KEY_12 }}
+          K13: ${{ secrets.OPENCODE_KEY_13 }}
+          K14: ${{ secrets.OPENCODE_KEY_14 }}
+          K15: ${{ secrets.OPENCODE_KEY_15 }}
+          K16: ${{ secrets.OPENCODE_KEY_16 }}
+          K17: ${{ secrets.OPENCODE_KEY_17 }}
+          K18: ${{ secrets.OPENCODE_KEY_18 }}
+          K19: ${{ secrets.OPENCODE_KEY_19 }}
+          K20: ${{ secrets.OPENCODE_KEY_20 }}
+          MATRIX_WORKER_ID: ${{ needs.prepare.outputs.worker_id }}
+          KEY_SLOT: ${{ needs.prepare.outputs.key_slot }}
+          JOB_START_EPOCH: ${{ steps.job_timer.outputs.start_epoch }}
+          FORCED_PHASE: ${{ github.event.inputs.phase_id }}
+          OPS_REPO_SLUG: ${{ github.repository }}
+          UPSTREAM_ISSUE_TOKEN: ${{ secrets.GH_PAT || secrets.RB_ECOSYSTEM_TOKEN || secrets.REDBLUE_TOKEN || secrets.GITHUB_TOKEN }}
+          CROSS_TOKEN: ${{ secrets.GH_PAT || secrets.RB_ECOSYSTEM_TOKEN || secrets.REDBLUE_TOKEN }}
+          DEPLOY_KEY: ${{ secrets.TARGET_DEPLOY_KEY || secrets.REDBLUE_DEPLOY_KEY }}
+          CAN_PUSH: ${{ steps.target_git.outputs.can_push }}
+        run: |
+          set +e
+          unset OPENCODE_API_KEY OPENCODE_KEYS_CSV || true
+          export OPENCODE_NO_KEY="1"
+          export RBOPS_KEY_POOL=""
+          echo "quota_hit=false" >> "$GITHUB_OUTPUT"
+          mkdir -p logs
+          rm -f logs/zero_work_models 2>/dev/null || true
+          export WORKER_ID="worker-${MATRIX_WORKER_ID}"
+          export WORKER_INDEX=$(( MATRIX_WORKER_ID - 1 ))
+          export ORG_NAME="rbl-ide"
+          export TARGET_REPO="$PWD/target-repo"
+          export RB_PKG_DIR="$PWD/rb-pkg"
+          chmod +x ops-core/dispatch.sh ops-core/verify.sh 2>/dev/null || true
+          [ -d target-repo/.git ] || { echo "target-repo missing; cannot drain"; exit 1; }
+          git config user.name "rbops-bot"
+          git config user.email "rbops-bot@users.noreply.github.com"
+          START_EPOCH="${JOB_START_EPOCH:-$(date -u +%s)}"
+          JOB_LIMIT="${RBOPS_JOB_LIMIT:-21000}"
+          DRAIN_LIMIT="${RBOPS_DRAIN_LIMIT:-18000}"
+          ITER=0
+          ATTEMPTED=""
+          DEFER_STREAK=0
+
+          land_phase() {
+          CLAIMED_PHASE="$1"
+          PUSHED_TARGET=true
+          # Read the phase outcome BEFORE touching the target repo. A phase that
+          # failed its gate must not land on main: that is how half-finished code
+          # (app-lsp's 300-key cap against a 256 spec, app-miniserve's compare bug)
+          # reached main and kept the nightly sweep red forever. Its work stays in
+          # refs/heads/wip/<phase> and in the artifact patch, and the next attempt
+          # resumes from there.
+          OUTCOME_FILE="logs/worker-${MATRIX_WORKER_ID}.outcome.json"
+          OUT_ST="pending"
+          if [ -f "$OUTCOME_FILE" ]; then
+            OUT_ST=$(jq -r '.status // "pending"' "$OUTCOME_FILE" 2>/dev/null || echo "pending")
+            OUT_ST=$(printf '%s' "$OUT_ST" | tr -d '\r\n')
+          fi
+          LAND_PARTIAL="false"
+          if [ -f "$OUTCOME_FILE" ]; then
+            LAND_PARTIAL=$(jq -r '.land_partial // false' "$OUTCOME_FILE" 2>/dev/null || echo false)
+          fi
+          if [ "$CAN_PUSH" = "true" ] && { [ "$OUT_ST" = "completed" ] || [ "$LAND_PARTIAL" = "true" ]; }; then
+            if [ -n "${DEPLOY_KEY:-}" ]; then
+              mkdir -p "$HOME/.ssh" && chmod 700 "$HOME/.ssh"
+              SSHKEY="$HOME/.ssh/target_key"
+              if printf '%s' "$DEPLOY_KEY" | grep -q 'BEGIN OPENSSH PRIVATE KEY'; then
+                printf '%s' "$DEPLOY_KEY" > "$SSHKEY"
+              else
+                printf '%s' "$DEPLOY_KEY" | base64 -d > "$SSHKEY"
+              fi
+              chmod 600 "$SSHKEY"
+              printf '%s\n' "github.com ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIOMqqnkVzrm0SdG6UOoqKLsabgH5C9okWi0dh2l9GKJl" > "$HOME/.ssh/known_hosts_rb"
+              export GIT_SSH_COMMAND="ssh -i $SSHKEY -o IdentitiesOnly=yes -o UserKnownHostsFile=$HOME/.ssh/known_hosts_rb -o StrictHostKeyChecking=yes"
+              git -C target-repo remote set-url origin "git@github.com:rbl-ide/ide.git"
+            elif [ -n "${CROSS_TOKEN:-}" ]; then
+              git -C target-repo remote set-url origin "https://x-access-token:${CROSS_TOKEN}@github.com/rbl-ide/ide.git"
+            fi
+            # Hygiene guard: delete untracked stray root files & control-char/non-ASCII/invalid filenames before staging
+            python3 - <<'PY'
+          import os, pathlib, subprocess
+          root = pathlib.Path("target-repo")
+          allowed_roots = {
+              ".gitignore", ".gitattributes", ".coderabbit.yaml", ".github", "README.md", "AGENTS.md",
+              "LICENSE", "opencode.json", "Makefile", "Cargo.toml", "Cargo.lock", "run_tests.rb",
+              "lakefile.lean", "lean-toolchain", "rb.toml", "redblue.manifest", "apps", "packages",
+              "docs", "tests", "src", "sim", "kernel", "fs", "userland", "desktop", "modules",
+              "tools", "lean", "theorems", "rb-lsp", "rb-lsp-diag", "textmate", "tree-sitter-redblue", "vscode-client"
+          }
+          out = subprocess.check_output(["git", "-C", str(root), "ls-files", "--others", "--exclude-standard", "-z"])
+          import re
+          scratch_re = re.compile(r"^(_?dbg|_?tmp|tmp_|scratch|probe|xx_)", re.I)
+          for raw in out.split(b"\x00"):
+              if not raw:
+                  continue
+              rel = raw.decode("utf-8", errors="surrogateescape")
+              top = rel.split("/")[0]
+              base = os.path.basename(rel)
+              is_stray_root = ("/" not in rel) and (top not in allowed_roots)
+              has_bad_char = any(ord(c) < 32 or ord(c) == 127 or ord(c) > 126 or c in '<>:"|?*' for c in rel)
+              # Debug/scratch leftovers are never deliverables, wherever they sit.
+              # The old guard only looked at the repository root, so worker probes
+              # such as apps/<app>/_dbg*.rbl and tests/_tmp_*.rbl landed on main.
+              is_scratch = bool(scratch_re.match(base)) or base.endswith(("~", ".orig", ".rej", ".bak"))
+              p = root / rel
+              is_empty_test = (
+                  base.endswith((".rbl", ".rb")) and p.is_file() and p.stat().st_size == 0
+              )
+              if is_stray_root or has_bad_char or is_scratch or is_empty_test:
+                  try:
+                      if p.is_symlink() or p.is_file():
+                          p.unlink()
+                          print(f"::warning::Removed stray/invalid untracked file before commit: {rel!r}")
+                  except OSError:
+                      pass
+          # A `modules/<name>` file must hold the module, never a path to it.
+          # Several deliveries wrote the literal relative path instead, and the
+          # importer read that text as source, so every test importing the module
+          # failed with `ParserError: Unexpected token Dot` at 1:1 - all 13 files
+          # of sys_semver_parse. Repair the stub from `src/` here, before staging,
+          # so the shape cannot be committed again.
+          for modules_dir in root.glob("**/modules"):
+              if not modules_dir.is_dir():
+                  continue
+              for entry in modules_dir.iterdir():
+                  if not entry.is_file() or entry.suffix not in (".rb", ".rbl", ".redblue"):
+                      continue
+                  text = entry.read_text(encoding="utf-8", errors="replace").strip()
+                  if "\n" in text or not text.endswith((".rb", ".rbl", ".redblue")):
+                      continue
+                  if not text.startswith(("./", "../")):
+                      continue
+                  src = modules_dir.parent / "src"
+                  source = next(
+                      (src / (entry.stem + s) for s in (".rbl", ".redblue", ".rb")
+                       if (src / (entry.stem + s)).is_file()),
+                      None,
+                  )
+                  if source is None:
+                      entry.unlink()
+                      print(f"::warning::Removed a modules/ path stub with no source: {entry}")
+                      continue
+                  entry.write_text(source.read_text(encoding="utf-8"), encoding="utf-8")
+                  print(f"::warning::Repaired modules/ path stub from {source}: {entry}")
+          PY
+            # Force-add test fixtures (e.g. *.tmp, *.log, or files inside fixture .gitignore dirs) so local passing tests never break in clean nightly clones
+            rm -f target-repo/.rbops_wip_review_*.state 2>/dev/null || true
+            find target-repo \( -path '*/tests/fixtures/*' -o -path '*/tests/fixtures-*/*' \) \( -type f -o -type l \) ! -name '*.rbc' -exec git -C target-repo add -f -- {} + 2>/dev/null || true
+            git -C target-repo add -A
+            if ! git -C target-repo diff --cached --quiet; then
+              git -C target-repo commit -m "feat(rbl-ide): worker-${MATRIX_WORKER_ID} delivery [skip ci]"
+              PUSHED_TARGET=false
+              for ptry in 1 2 3 4 5; do
+                git -C target-repo pull --rebase origin main >/dev/null 2>&1 || true
+                if git -C target-repo push origin main >/dev/null 2>&1; then
+                  PUSHED_TARGET=true
+                  break
+                fi
+                sleep 3
+              done
+            fi
+            rm -f "$HOME/.ssh/target_key" 2>/dev/null || true
+          else
+            # Hygiene guard: delete untracked stray root files & control-char/non-ASCII/invalid filenames before staging
+            python3 - <<'PY'
+          import os, pathlib, subprocess
+          root = pathlib.Path("target-repo")
+          allowed_roots = {
+              ".gitignore", ".gitattributes", ".coderabbit.yaml", ".github", "README.md", "AGENTS.md",
+              "LICENSE", "opencode.json", "Makefile", "Cargo.toml", "Cargo.lock", "run_tests.rb",
+              "lakefile.lean", "lean-toolchain", "rb.toml", "redblue.manifest", "apps", "packages",
+              "docs", "tests", "src", "sim", "kernel", "fs", "userland", "desktop", "modules",
+              "tools", "lean", "theorems", "rb-lsp", "rb-lsp-diag", "textmate", "tree-sitter-redblue", "vscode-client"
+          }
+          out = subprocess.check_output(["git", "-C", str(root), "ls-files", "--others", "--exclude-standard", "-z"])
+          import re
+          scratch_re = re.compile(r"^(_?dbg|_?tmp|tmp_|scratch|probe|xx_)", re.I)
+          for raw in out.split(b"\x00"):
+              if not raw:
+                  continue
+              rel = raw.decode("utf-8", errors="surrogateescape")
+              top = rel.split("/")[0]
+              base = os.path.basename(rel)
+              is_stray_root = ("/" not in rel) and (top not in allowed_roots)
+              has_bad_char = any(ord(c) < 32 or ord(c) == 127 or ord(c) > 126 or c in '<>:"|?*' for c in rel)
+              # Debug/scratch leftovers are never deliverables, wherever they sit.
+              # The old guard only looked at the repository root, so worker probes
+              # such as apps/<app>/_dbg*.rbl and tests/_tmp_*.rbl landed on main.
+              is_scratch = bool(scratch_re.match(base)) or base.endswith(("~", ".orig", ".rej", ".bak"))
+              p = root / rel
+              is_empty_test = (
+                  base.endswith((".rbl", ".rb")) and p.is_file() and p.stat().st_size == 0
+              )
+              if is_stray_root or has_bad_char or is_scratch or is_empty_test:
+                  try:
+                      if p.is_symlink() or p.is_file():
+                          p.unlink()
+                          print(f"::warning::Removed stray/invalid untracked file before commit: {rel!r}")
+                  except OSError:
+                      pass
+          # A `modules/<name>` file must hold the module, never a path to it.
+          # Several deliveries wrote the literal relative path instead, and the
+          # importer read that text as source, so every test importing the module
+          # failed with `ParserError: Unexpected token Dot` at 1:1 - all 13 files
+          # of sys_semver_parse. Repair the stub from `src/` here, before staging,
+          # so the shape cannot be committed again.
+          for modules_dir in root.glob("**/modules"):
+              if not modules_dir.is_dir():
+                  continue
+              for entry in modules_dir.iterdir():
+                  if not entry.is_file() or entry.suffix not in (".rb", ".rbl", ".redblue"):
+                      continue
+                  text = entry.read_text(encoding="utf-8", errors="replace").strip()
+                  if "\n" in text or not text.endswith((".rb", ".rbl", ".redblue")):
+                      continue
+                  if not text.startswith(("./", "../")):
+                      continue
+                  src = modules_dir.parent / "src"
+                  source = next(
+                      (src / (entry.stem + s) for s in (".rbl", ".redblue", ".rb")
+                       if (src / (entry.stem + s)).is_file()),
+                      None,
+                  )
+                  if source is None:
+                      entry.unlink()
+                      print(f"::warning::Removed a modules/ path stub with no source: {entry}")
+                      continue
+                  entry.write_text(source.read_text(encoding="utf-8"), encoding="utf-8")
+                  print(f"::warning::Repaired modules/ path stub from {source}: {entry}")
+          PY
+            # Force-add test fixtures (e.g. *.tmp, *.log, or files inside fixture .gitignore dirs) so local passing tests never break in clean nightly clones
+            rm -f target-repo/.rbops_wip_review_*.state 2>/dev/null || true
+            find target-repo \( -path '*/tests/fixtures/*' -o -path '*/tests/fixtures-*/*' \) \( -type f -o -type l \) ! -name '*.rbc' -exec git -C target-repo add -f -- {} + 2>/dev/null || true
+            git -C target-repo add -A
+            if ! git -C target-repo diff --cached --quiet; then
+              git -C target-repo diff --cached > "work-worker-${MATRIX_WORKER_ID}.patch" || true
+              PUSHED_TARGET=false
+              echo "::warning::Target changes captured in work-worker-${MATRIX_WORKER_ID}.patch because GH_PAT / TARGET_DEPLOY_KEY is missing; phase will remain pending."
+            fi
+          fi
+
+          OUTCOME_FILE="logs/worker-${MATRIX_WORKER_ID}.outcome.json"
+          OUT_ST="pending"
+          if [ -f "$OUTCOME_FILE" ]; then
+            OUT_ST=$(jq -r '.status // "pending"' "$OUTCOME_FILE" 2>/dev/null || echo "pending")
+            OUT_ST=$(printf '%s' "$OUT_ST" | tr -d '\r\n')
+            T_NAME=$(jq -r '.target_name // ""' "$OUTCOME_FILE" 2>/dev/null || true)
+            C_ID=$(jq -r '.concept_id // ""' "$OUTCOME_FILE" 2>/dev/null || true)
+            T_TITLE=$(jq -r '.title // ""' "$OUTCOME_FILE" 2>/dev/null || true)
+            if [ "$OUT_ST" = "completed" -a "$PUSHED_TARGET" = "true" ] || [ "$OUT_ST" = "skipped_duplicate" ] || [ "$OUT_ST" = "deferred_upstream" ] || [ "$OUT_ST" = "blocked_permanent" ]; then
+              git push origin ":refs/heads/wip/${CLAIMED_PHASE}" >/dev/null 2>&1 || true
+            fi
+            if [ "$OUT_ST" = "completed" ] && [ "$PUSHED_TARGET" = "true" ] && [ "ide" = "pkg" ] && [ -n "$T_NAME" ] && [ -d "rb-pkg/scripts" ]; then
+              SRC_HASH=$(find "target-repo/packages/${T_NAME}/src" -type f 2>/dev/null | sort | xargs sha256sum 2>/dev/null | sha256sum | cut -d' ' -f1 || echo "none")
+              chmod +x rb-pkg/scripts/*.sh || true
+              for rtry in 1 2 3 4 5; do
+                git -C rb-pkg fetch origin main >/dev/null 2>&1 || true
+                git -C rb-pkg reset --hard origin/main >/dev/null 2>&1 || true
+                if [ -n "$C_ID" ]; then
+                  rb-pkg/scripts/register_capability.sh "$C_ID" "rbl-ide" "$T_NAME" "$T_TITLE" || true
+                  git -C rb-pkg add capabilities/ || true
+                fi
+                rb-pkg/scripts/register_package.sh "$T_NAME" "rbl-ide" "0.1.0" "$SRC_HASH" && break || true
+                sleep 2
+              done
+            fi
+            if [ "$OUT_ST" = "completed" ] && [ "$PUSHED_TARGET" != "true" ]; then
+              echo "::warning::Releasing $CLAIMED_PHASE back to pending because target push did not land."
+              OUT_ST="pending"
+            fi
+          else
+            echo "::warning::Outcome file missing for $CLAIMED_PHASE; releasing back to pending."
+          fi
+
+          git config user.name "rbops-bot"
+          git config user.email "rbops-bot@users.noreply.github.com"
+          for attempt in $(seq 1 20); do
+            git rebase --abort >/dev/null 2>&1 || true
+            git fetch origin main >/dev/null 2>&1 || true
+            git reset --hard origin/main >/dev/null 2>&1 || true
+            python3 - "$OUTCOME_FILE" "$CLAIMED_PHASE" "$OUT_ST" <<'PY'
+          import json, sys
+          from pathlib import Path
+          out_path, claimed_id, forced_st = sys.argv[1:4]
+          out = json.loads(Path(out_path).read_text(encoding="utf-8")) if Path(out_path).exists() else {}
+          pfile = Path("phases.json")
+          data = json.loads(pfile.read_text(encoding="utf-8"))
+          pid = out.get("phase_id") or claimed_id
+          for p in data.get("phases", []):
+              if p.get("id") == pid:
+                  p["status"] = forced_st
+                  p.pop("claimed_by", None)
+                  p.pop("claimed_at", None)
+                  if "attempts" in out:
+                      p["attempts"] = out["attempts"]
+                  if "deferred_attempts" in out:
+                      p["deferred_attempts"] = out["deferred_attempts"]
+                  if "reopened_count" in out:
+                      p["reopened_count"] = out["reopened_count"]
+                  if out.get("upstream_issue_number"):
+                      p["upstream_issue_number"] = out["upstream_issue_number"]
+                  if out.get("upstream_issue_url"):
+                      p["upstream_issue_url"] = out["upstream_issue_url"]
+                  if out.get("duplicate_of"):
+                      p["duplicate_of"] = out["duplicate_of"]
+                  # Hardening is scheduled by the auditor's O(1) harden_cursor at a
+                  # capped rate, never automatically after every delivery. Queueing
+                  # slice 2 and 3 for every package filled the queue with rework and
+                  # starved new-package synthesis (4 new packages in 20 hours).
+                  if forced_st == "completed" and "ide" in ("pkg", "app") and not out.get("duplicate_of"):
+                      tkey = "package" if "ide" == "pkg" else "app"
+                      tgt = p.get(tkey)
+                      cur_sl = int(p.get("slice") or 1)
+                      want_next = bool(out.get("add_slice")) and cur_sl < 6
+                      if tgt and want_next:
+                          next_sl = cur_sl + 1
+                          already = any(
+                              x.get(tkey) == tgt and int(x.get("slice") or 1) == next_sl and x.get("status") in ("pending", "in_progress", "completed")
+                              for x in data.get("phases", [])
+                          )
+                          if not already:
+                              n_idx = len(data.get("phases", [])) + 1
+                              custom_goal = (out.get("next_slice_goal") or "").strip()
+                              if "ide" == "pkg":
+                                  cid = p.get("concept_id") or f"pkg_{tgt}"
+                                  dom_tag = cid.split("_")[0] if "_" in cid else "pkg"
+                                  data["phases"].append({
+                                      "id": f"pkg-{dom_tag}-{n_idx:03d}",
+                                      "package": tgt,
+                                      "concept_id": cid,
+                                      "is_hardening": True,
+                                      "priority": "continuous",
+                                      "slice": next_sl,
+                                      "title": f"{tgt} Slice {next_sl} Hardening: " + (custom_goal[:80] if custom_goal else "Edge cases, malformed inputs, spec compliance & stress tests"),
+                                      "goal": custom_goal or f"Read existing packages/{tgt}/src/ and tests/, preserve all working APIs/tests (never delete), and add comprehensive edge-case handling, error paths, and tests.",
+                                      "accept": [f"ops-core/verify.sh {tgt} exits 0"],
+                                      "status": "pending",
+                                      "timeout_min": 90,
+                                  })
+                              else:
+                                  data["phases"].append({
+                                      "id": f"app-{n_idx:03d}",
+                                      "app": tgt,
+                                      "is_hardening": True,
+                                      "priority": "continuous",
+                                      "slice": next_sl,
+                                      "title": f"{tgt} Slice {next_sl} Hardening: " + (custom_goal[:80] if custom_goal else "Persistence, concurrency, error recovery, CLI completeness & edge-case tests"),
+                                      "goal": custom_goal or f"Read existing apps/{tgt}/src/ and tests/, preserve all working features/tests (never delete), and add production-grade edge-case handling, real-world features, and tests.",
+                                      "accept": [f"ops-core/verify.sh {tgt} exits 0"],
+                                      "status": "pending",
+                                      "timeout_min": 120,
+                                  })
+          data["pending"] = sum(1 for p in data.get("phases", []) if p.get("status") == "pending")
+          data["completed"] = sum(1 for p in data.get("phases", []) if p.get("status") == "completed")
+          pfile.write_text(json.dumps(data, indent=2) + "\n", encoding="utf-8")
+          PY
+            git add phases.json
+            if ! git diff --cached --quiet; then
+              git commit -m "chore(phases): record worker-${MATRIX_WORKER_ID} $CLAIMED_PHASE ($OUT_ST) [skip ci]" || true
+              if git push origin main; then
+                break
+              fi
+              sleep $(( (RANDOM % (attempt * 2)) + attempt ))
+            else
+              break
+            fi
+          done
+          }
+
+          while :; do
+            NOW_EPOCH=$(date -u +%s)
+            ELAPSED=$(( NOW_EPOCH - START_EPOCH ))
+            if [ "$ELAPSED" -ge "$DRAIN_LIMIT" ]; then
+              echo "Time budget reached (${ELAPSED}s >= ${DRAIN_LIMIT}s); stopping drain."
+              break
+            fi
+            ITER=$(( ITER + 1 ))
+            echo "::group::Drain iteration $ITER (elapsed ${ELAPSED}s)"
+            git -C target-repo fetch origin main >/dev/null 2>&1 || true
+            git -C target-repo reset --hard origin/main >/dev/null 2>&1 || true
+            git -C target-repo clean -fd >/dev/null 2>&1 || true
+            rm -f "logs/worker-${MATRIX_WORKER_ID}.outcome.json" "work-worker-${MATRIX_WORKER_ID}.patch"
+            CLAIMED=""
+            PENDING_LEFT=0
+            FORCED=""
+            [ "$ITER" -eq 1 ] && FORCED="${FORCED_PHASE:-}"
+            sleep $(( (MATRIX_WORKER_ID + ITER) % 5 ))
+          for attempt in $(seq 1 20); do
+            git rebase --abort >/dev/null 2>&1 || true
+            git fetch origin main >/dev/null 2>&1 || true
+            git reset --hard origin/main >/dev/null 2>&1 || true
+            CLAIMED=$(python3 - "$MATRIX_WORKER_ID" "$FORCED" "$ELAPSED" "$JOB_LIMIT" "$ATTEMPTED" <<'PY'
+          import json, sys
+          from datetime import datetime, timezone
+          from pathlib import Path
+          wid, forced, elapsed, job_limit, attempted_raw = sys.argv[1], (sys.argv[2] or "").strip(), int(sys.argv[3]), int(sys.argv[4]), sys.argv[5]
+          attempted = set((attempted_raw or "").split())
+          pfile = Path("phases.json")
+          data = json.loads(pfile.read_text(encoding="utf-8"))
+          if data.get("locked", False):
+              print("")
+              sys.exit(0)
+          phases = data.get("phases", [])
+          completed = {p["id"] for p in phases if p.get("status") == "completed"}
+
+          def target_of(p):
+              # One phase per package/app is enough: slice 2 and slice 3 of the
+              # same target edit the same files and collide on push.
+              return p.get("package") or p.get("app") or p.get("component") or p.get("id")
+
+          busy = {target_of(p) for p in phases if p.get("status") == "in_progress"}
+          MIN_TAIL_MIN = 20
+
+          def _fits(p):
+              t = int(p.get("timeout_min") or 90)
+              return elapsed + t * 60 + 600 <= job_limit
+
+          def _tail_possible(p):
+              # Near the end of the job budget a 90/120-minute phase no longer
+              # fits, which used to leave the worker idle for the last hour.
+              # Allow a shortened claim when at least MIN_TAIL_MIN remains.
+              return elapsed + MIN_TAIL_MIN * 60 + 600 <= job_limit
+
+          pick = None
+          if forced and wid == "1":
+              for p in phases:
+                  if p.get("id") == forced and p.get("status") == "pending" and target_of(p) not in busy:
+                      pick = p
+                      break
+          if pick is None:
+              elig = [
+                  p for p in phases
+                  if p.get("status") == "pending"
+                  and p.get("id") not in attempted
+                  and target_of(p) not in busy
+                  and all(d in completed for d in (p.get("depends_on") or []))
+                  and (_fits(p) or _tail_possible(p))
+              ]
+              if elig:
+                  # A phase queued from a real nightly-sweep failure is the only
+                  # work that unblocks the release gate, so it goes first.
+                  fix_elig = [p for p in elig if p.get("priority") == "fix"]
+                  if fix_elig:
+                      pool = fix_elig
+                  else:
+                      # Balance new targets and slice hardening 1:1 across workers/iterations
+                      harden_elig = [p for p in elig if p.get("is_hardening")]
+                      new_elig = [p for p in elig if not p.get("is_hardening")]
+                      prefer_new = ((int(wid) + len(attempted)) % 2) == 1
+                      if prefer_new and new_elig:
+                          pool = new_elig
+                      elif not prefer_new and harden_elig:
+                          pool = harden_elig
+                      else:
+                          pool = new_elig or harden_elig or elig
+                  # Deduplicate by target so two workers never claim two slices
+                  # of the same package in the same tick.
+                  seen = set()
+                  unique = []
+                  for p in pool:
+                      t = target_of(p)
+                      if t in seen:
+                          continue
+                      seen.add(t)
+                      unique.append(p)
+                  pick = unique[(int(wid) - 1) % len(unique)]
+          if pick is not None and not _fits(pick):
+              _eff = max(MIN_TAIL_MIN, (job_limit - elapsed - 600) // 60)
+              print(f"clamping {pick.get('id')} timeout {pick.get('timeout_min')} -> {_eff} min to use the remaining job budget", file=__import__("sys").stderr)
+              pick["timeout_min"] = _eff
+          if pick is None:
+              print("")
+              sys.exit(0)
+          pick["status"] = "in_progress"
+          pick["claimed_by"] = f"worker-{wid}"
+          pick["claimed_at"] = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+          data["pending"] = sum(1 for p in phases if p.get("status") == "pending")
+          data["completed"] = sum(1 for p in phases if p.get("status") == "completed")
+          pfile.write_text(json.dumps(data, indent=2) + "\n", encoding="utf-8")
+          print(pick["id"])
+          PY
+            )
+            if [ -z "$CLAIMED" ]; then
+              break
+            fi
+            git add phases.json
+            if ! git diff --cached --quiet; then
+              git commit -m "chore(claim): worker-${MATRIX_WORKER_ID} claimed $CLAIMED (drain $ITER) [skip ci]" || true
+              if git push origin main; then
+                break
+              fi
+              CLAIMED=""
+              # Jittered exponential backoff + a fresh fetch of the ref: a burst
+              # of simultaneous claims is exactly what makes GitHub refuse a push.
+              sleep $(( (RANDOM % (attempt * 2)) + attempt ))
+            else
+              break
+            fi
+          done
+
+            PENDING_LEFT=$(jq '[.phases[] | select(.status == "pending")] | length' phases.json 2>/dev/null || echo 0)
+            PENDING_LEFT=$(printf '%s' "$PENDING_LEFT" | tr -cd '0-9')
+            if [ -z "$CLAIMED" ]; then
+              if [ "${IDLE_TRIES:-0}" = "0" ]; then
+                if [ "$PENDING_LEFT" -gt 0 ]; then
+                  echo "No claimable phase while $PENDING_LEFT pending (deps/busy/time budget); triggering auditor synthesis."
+                  gh workflow run auditor.yml -f force=true -R "$GITHUB_REPOSITORY" 2>/dev/null || true
+                elif [ "$PENDING_LEFT" -le 12 ]; then
+                  gh workflow run auditor.yml -R "$GITHUB_REPOSITORY" 2>/dev/null || true
+                fi
+              fi
+              IDLE_TRIES=$(( ${IDLE_TRIES:-0} + 1 ))
+              BUSY_LEFT=$(jq '[.phases[] | select(.status == "in_progress")] | length' phases.json 2>/dev/null || echo 0)
+              BUSY_LEFT=$(printf '%s' "$BUSY_LEFT" | tr -cd '0-9')
+              if [ "$IDLE_TRIES" -le 10 ] && { [ "$PENDING_LEFT" -gt 0 ] || [ "$BUSY_LEFT" -gt 0 ]; }; then
+                echo "No claimable phase yet ($PENDING_LEFT pending, $BUSY_LEFT in progress); waiting for the queue or a landing to free work (idle try $IDLE_TRIES/10)."
+                echo "::endgroup::"
+                sleep 60
+                continue
+              fi
+              echo "No claimable phase remains; stopping drain."
+              echo "::endgroup::"
+              break
+            fi
+            IDLE_TRIES=0
+            echo "Claimed $CLAIMED for worker ${MATRIX_WORKER_ID} (iteration $ITER)."
+            ops-core/dispatch.sh run "$CLAIMED" || echo "::warning::Dispatch for $CLAIMED exited non-zero; landing its state."
+            ( land_phase "$CLAIMED" ) || echo "::warning::Landing for $CLAIMED failed; its phase remains in_progress for the next run."
+            ATTEMPTED="$ATTEMPTED $CLAIMED"
+            INC_KIND=$(jq -r '.inc // ""' "logs/worker-${MATRIX_WORKER_ID}.outcome.json" 2>/dev/null || echo "")
+            if [ "$INC_KIND" = "inc_defer" ]; then
+              echo "::warning::Quota/infra limit reached on worker ${MATRIX_WORKER_ID} (key slot ${SLOT}); verified WIP checkpoint/patch and terminating to respawn on a fresh VM."
+              echo "quota_hit=true" >> "$GITHUB_OUTPUT"
+              rm -f "logs/worker-${MATRIX_WORKER_ID}.outcome.json"
+              echo "::endgroup::"
+              break
+            fi
+            rm -f "logs/worker-${MATRIX_WORKER_ID}.outcome.json"
+            echo "::endgroup::"
+          done
+
+
+      - name: Snapshot Unlanded Worker Patch (if any)
+        if: always()
+        shell: bash
+        run: |
+          WID="${{ needs.prepare.outputs.worker_id }}"
+          if [ -d target-repo/.git ] && [ ! -s "work-worker-${WID}.patch" ]; then
+            git -C target-repo add -N . 2>/dev/null || true
+            git -C target-repo diff HEAD > "work-worker-${WID}.patch" 2>/dev/null || true
+            [ -s "work-worker-${WID}.patch" ] || rm -f "work-worker-${WID}.patch"
+          fi
+
+      - name: Upload Worker Logs & Patch Artifacts
+        if: always()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: worker-${{ needs.prepare.outputs.worker_id }}-artifacts
+          path: |
+            logs/
+            work-worker-*.patch
+          retention-days: 14
+          if-no-files-found: ignore
+
+  retrigger:
+    needs: [prepare, execute]
+    if: always()
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - name: Instant Auto-Retrigger (Fresh VM + Rotated Key on Quota)
+        env:
+          GH_TOKEN: ${{ secrets.GH_PAT || secrets.RB_ECOSYSTEM_TOKEN || secrets.REDBLUE_TOKEN || secrets.GITHUB_TOKEN }}
+        run: |
+          [ ! -f phases/.stop ] || { echo "phases/.stop present; skipping retrigger."; exit 0; }
+          PENDING=$(jq '[.phases[] | select(.status == "pending")] | length' phases.json 2>/dev/null || echo 0)
+          IN_PROGRESS=$(jq '[.phases[] | select(.status == "in_progress")] | length' phases.json 2>/dev/null || echo 0)
+          CLAIMABLE=$(python3 - <<'PY'
+          import json
+          data = json.load(open("phases.json", encoding="utf-8"))
+          ph = data.get("phases", [])
+          comp = {p["id"] for p in ph if p.get("status") == "completed"}
+          def tgt(p):
+              return p.get("package") or p.get("app") or p.get("component") or p.get("id")
+          busy = {tgt(p) for p in ph if p.get("status") == "in_progress"}
+          print(sum(1 for p in ph if p.get("status") == "pending"
+                    and tgt(p) not in busy
+                    and all(d in comp for d in (p.get("depends_on") or []))))
+          PY
+          )
+          REMAINING=$((PENDING + IN_PROGRESS))
+          LOW_WATERMARK=12
+          [ "$LOW_WATERMARK" -lt 2 ] && LOW_WATERMARK=2
+          WID="${{ needs.prepare.outputs.worker_id || '1' }}"
+          KSLOT="${{ needs.prepare.outputs.key_slot || '1' }}"
+          MKEYS="${{ needs.prepare.outputs.max_keys || '1' }}"
+          [ "${MKEYS:-0}" -ge 1 ] 2>/dev/null || MKEYS=1
+          QSTREAK="${{ needs.prepare.outputs.quota_streak || '0' }}"
+          QHIT="${{ needs.execute.outputs.quota_hit || 'false' }}"
+          if [ "$CLAIMABLE" -le "$LOW_WATERMARK" ] && [ "$WID" = "1" ]; then
+            echo "Claimable queue at/below watermark ($CLAIMABLE <= $LOW_WATERMARK); triggering auditor.yml."
+            gh workflow run auditor.yml -R "$GITHUB_REPOSITORY" || echo "::warning::Auditor dispatch failed."
+          fi
+          if [ "$REMAINING" -gt 0 ]; then
+            if [ "$QHIT" = "true" ]; then
+              NEXT_KEY=$(( (KSLOT % MKEYS) + 1 ))
+              NEXT_STREAK=$(( QSTREAK + 1 ))
+              if [ "$NEXT_STREAK" -ge 3 ]; then
+                echo "Quota exhausted $NEXT_STREAK consecutive times on worker $WID; sleeping 120s (max 2m) before fresh VM respawn."
+                sleep 120
+              else
+                sleep 5
+              fi
+              gh workflow run worker.yml -f worker_id="$WID" -f key_slot="$NEXT_KEY" -f quota_streak="$NEXT_STREAK" -R "$GITHUB_REPOSITORY" || echo "::warning::Quota-rotation dispatch failed."
+            else
+              sleep 5
+              gh workflow run worker.yml -f worker_id="$WID" -f key_slot="$KSLOT" -f quota_streak="0" -R "$GITHUB_REPOSITORY" || echo "::warning::Auto-retrigger dispatch failed."
+              if [ "$WID" = "1" ] && [ "12" -gt 1 ] && { [ "${{ github.event_name }}" = "schedule" ] || [ "$QSTREAK" -gt 0 ]; }; then
+                echo "Quota healthy on worker 1; waking workers 2..12."
+                for W in $(seq 2 12); do
+                  WK=$(( ((W - 1) % MKEYS) + 1 ))
+                  gh workflow run worker.yml -f worker_id="$W" -f key_slot="$WK" -f quota_streak="0" -R "$GITHUB_REPOSITORY" || true
+                done
+              fi
+            fi
+          fi

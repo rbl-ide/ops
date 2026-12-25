@@ -1,0 +1,13 @@
+# Runtime logs & scratch
+logs/
+phases/*.tmp*
+state/tmp*
+target/
+target-repo/
+target-packages/
+rb-pkg/
+work-*.patch
+*.log
+*.tmp
+.DS_Store
+Thumbs.db

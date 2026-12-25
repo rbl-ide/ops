@@ -1,0 +1,644 @@
+name: Autonomous Gap Auditor & Phase Synthesizer
+
+on:
+  schedule:
+    - cron: '0 3 * * *'
+  repository_dispatch:
+    types: [audit_tick, core_resolved]
+  workflow_dispatch:
+    inputs:
+      force:
+        description: "Run gap synthesis even if pending > low_watermark"
+        required: false
+        type: boolean
+        default: false
+
+permissions:
+  contents: write
+  actions: write
+
+concurrency:
+  group: auditor-rbl-ide/ops
+  cancel-in-progress: false
+
+jobs:
+  audit:
+    name: Gap Audit & Phase Synthesis (rbl-ide/ops)
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+
+    steps:
+      - name: Checkout Ops Repository
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+
+      - name: Checkout Target Repository (rbl-ide/ide)
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          repository: rbl-ide/ide
+          path: target-repo
+
+      - name: Checkout Global Registry (authorss81/rb-pkg)
+        if: false
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          repository: authorss81/rb-pkg
+          path: rb-pkg
+          token: ${{ secrets.GH_PAT || secrets.RB_ECOSYSTEM_TOKEN || secrets.REDBLUE_TOKEN || secrets.GITHUB_TOKEN }}
+
+      - name: Unblock Resolved & Synthesize Missing Phases
+        env:
+          GH_TOKEN: ${{ secrets.GH_PAT || secrets.RB_ECOSYSTEM_TOKEN || secrets.REDBLUE_TOKEN || secrets.GITHUB_TOKEN }}
+          RAW_KEY_1: ${{ secrets.OPENCODE_KEY_1 }}
+          RAW_KEY_2: ${{ secrets.OPENCODE_KEY_2 }}
+          RAW_KEY_3: ${{ secrets.OPENCODE_KEY_3 }}
+          RAW_KEY_4: ${{ secrets.OPENCODE_KEY_4 }}
+          FORCE_AUDIT: ${{ github.event.inputs.force || 'false' }}
+        run: |
+          unset OPENCODE_API_KEY AUDITOR_KEYS_CSV || true
+          git config user.name "rbops-auditor"
+          git config user.email "rbops-bot@users.noreply.github.com"
+          ADDED_COUNT=0
+          for attempt in 1 2 3 4 5; do
+            git checkout -- phases.json || true
+            git pull --rebase origin main || true
+            ADDED_COUNT=$(python3 - <<'PY'
+          import json, os, subprocess
+          from pathlib import Path
+
+          with open("phases.json", "r", encoding="utf-8") as fh:
+              data = json.load(fh)
+
+          if data.get("locked", False):
+              print("Track locked; auditor standing by.", file=__import__("sys").stderr)
+              print("0")
+              raise SystemExit(0)
+
+          phases = data.get("phases", [])
+          added = []
+          for p in phases:
+              if p.get("status") == "needs_human":
+                  # Do NOT retire it. Retiring turned every exhausted phase into a
+                  # dead row (165 packages, 35 apps) while the real cause was a
+                  # boilerplate goal plus zero-edit model turns, not a defect in the
+                  # target. Re-arm it instead: attempts reset, and the goal starts
+                  # with a concrete instruction so the next turn has something to do.
+                  if p.get("duplicate_of") or p.get("upstream_issue_number"):
+                      p["status"] = "blocked_permanent"
+                      p["retired_reason"] = "duplicate or upstream-blocked; see duplicate_of/upstream_issue"
+                      continue
+                  target = p.get("package") or p.get("app") or p.get("component") or ""
+                  if target:
+                      area = "packages" if p.get("package") else ("apps" if p.get("app") else "src")
+                      p["goal"] = (
+                          f"Requeued after retirement. Work only inside {area}/{target}/: read src/ and tests/, "
+                          f"then WRITE code. Add at least one new edge-case/failure test per public function that "
+                          f"tests/ does not already cover, and fix src/ so all tests (old and new) pass. "
+                          f"Original goal: " + str(p.get("goal") or p.get("title") or "")
+                      )[:1800]
+                  p["status"] = "pending"
+                  p["attempts"] = 0
+                  p["deferred_attempts"] = 0
+                  p.pop("retired_reason", None)
+                  p["requeued_at"] = __import__("datetime").datetime.now(
+                      __import__("datetime").timezone.utc
+                  ).strftime("%Y-%m-%dT%H:%M:%SZ")
+              if p.get("status") != "deferred_upstream":
+                  continue
+              inum = p.get("upstream_issue_number")
+              if not inum:
+                  continue
+              proc = subprocess.run(
+                  ["gh", "api", f"repos/authorss81/rbops/issues/{inum}", "--jq", ".state"],
+                  capture_output=True, text=True
+              )
+              if proc.returncode == 0 and proc.stdout.strip() == "closed":
+                  reopened = int(p.get("reopened_count") or 0)
+                  p["status"] = "blocked_permanent" if reopened >= 2 else "pending"
+                  if p["status"] == "pending":
+                      p["attempts"] = 0
+                      p["reopened_count"] = reopened + 1
+
+          # Same splice as the worker preflight: retired phases never complete, so
+          # dependents inherit the retired phase's own dependencies instead of
+          # waiting on it forever.
+          retired_ids = {p["id"] for p in phases if p.get("status") == "blocked_permanent"}
+          if retired_ids:
+              deps_map = {p["id"]: list(p.get("depends_on") or []) for p in phases}
+
+              def _live_deps(pid, seen=None):
+                  seen = set() if seen is None else seen
+                  if pid in seen:
+                      return []
+                  if pid not in retired_ids:
+                      return [pid]
+                  seen.add(pid)
+                  out = []
+                  for dep in deps_map.get(pid, []):
+                      for live in _live_deps(dep, seen):
+                          if live not in out:
+                              out.append(live)
+                  return out
+
+              for p in phases:
+                  if p.get("status") != "pending":
+                      continue
+                  deps = list(p.get("depends_on") or [])
+                  if not any(d in retired_ids for d in deps):
+                      continue
+                  merged = []
+                  for dep in deps:
+                      for live in _live_deps(dep):
+                          if live not in merged:
+                              merged.append(live)
+                  if merged != deps:
+                      p["depends_on"] = merged
+
+          pending = [p for p in phases if p.get("status") == "pending"]
+          pending_new = [p for p in pending if not p.get("is_hardening")]
+          force = os.environ.get("FORCE_AUDIT", "false").lower() == "true"
+
+          # A pending phase that no worker can claim (unmet deps, target busy, or
+          # a timeout that no longer fits) must not keep the auditor asleep. Count
+          # claimable new-target phases, not raw pending rows.
+          completed_ids = {p["id"] for p in phases if p.get("status") == "completed"}
+          busy_targets = {
+              p.get("package") or p.get("app") or p.get("component") or p.get("id")
+              for p in phases if p.get("status") == "in_progress"
+          }
+
+          def _claimable(p):
+              t = p.get("package") or p.get("app") or p.get("component") or p.get("id")
+              return t not in busy_targets and all(d in completed_ids for d in (p.get("depends_on") or []))
+
+          claimable_new = [p for p in pending_new if _claimable(p)]
+
+          if len(claimable_new) > 12 and not force:
+              print(f"Queue healthy with {len(claimable_new)} claimable new-target phases ({len(pending_new)} pending, {len(pending)} total) (> 12); no audit synthesis needed.", file=__import__("sys").stderr)
+              print("0")
+              raise SystemExit(0)
+
+          track = "ide"
+          domain = "ide"
+          existing_targets = {
+              p.get("package") or p.get("app") or p.get("component") or p.get("id")
+              for p in phases
+          }
+
+          batch_size = max(30, 12 * 2) if track in ("pkg", "app") else max(6, 12 * 2)
+          if track == "pkg":
+              pkg_dir = Path("target-repo/packages")
+              existing_dirs = {p.name for p in pkg_dir.iterdir() if p.is_dir()} if pkg_dir.exists() else set()
+              tax_root = Path("rb-pkg/taxonomy") if domain == "all" else Path(f"rb-pkg/taxonomy/{domain}")
+              idx = len(phases) + 1
+              indexed_names = {p.stem for p in Path("rb-pkg/index").rglob("*.json")} if Path("rb-pkg/index").exists() else set()
+              leased_names = {p.stem for p in Path("rb-pkg/leases").glob("*.json")} if Path("rb-pkg/leases").exists() else set()
+              if tax_root.exists():
+                  for tf in sorted(tax_root.rglob("*.json")):
+                      tax = json.loads(tf.read_text(encoding="utf-8"))
+                      dom_tag = tax.get("domain", domain)
+                      for concept in tax.get("concepts", []):
+                          cname = concept["canonical_name"]
+                          cid = concept["id"]
+                          if cname in existing_targets or cname in existing_dirs or cname in indexed_names or cname in leased_names:
+                              continue
+                          if Path(f"rb-pkg/capabilities/{cid}.json").exists():
+                              continue
+                          phases.append({
+                              "id": f"pkg-{dom_tag}-{idx:03d}",
+                              "package": cname,
+                              "concept_id": cid,
+                              "title": concept["title"],
+                              "goal": f"Implement pure-Redblue package '{cname}' ({cid})",
+                              "accept": [
+                                  f"ops-core/verify.sh {cname} exits 0",
+                                  "Required functions implemented: " + ", ".join(concept.get("required_functions", []))
+                              ],
+                              "status": "pending",
+                              "timeout_min": 90
+                          })
+                          existing_targets.add(cname)
+                          added.append(cname)
+                          idx += 1
+                          if len(added) >= batch_size:
+                              break
+                      if len(added) >= batch_size:
+                          break
+          elif track == "rbos":
+              candidates = [
+                  ("nvme-disk", 2, 4, "Tier 2 Driver: NVMe PCIe block queue driver & QEMU verification"),
+                  ("usb-hid-mouse", 2, 4, "Tier 2 Driver: USB xHCI mouse & tablet HID event driver"),
+                  ("acpi-power", 2, 4, "Tier 2 Driver: ACPI FADT parser & soft-poweroff S5 controller"),
+                  ("virtio-snd", 2, 4, "Tier 2 Driver: VirtIO-Sound PCM audio stream queue driver"),
+                  ("sim-ipc-pipes", 1, 5, "Tier 1 OS Simulator: POSIX pipes, ring buffers & signals test suite"),
+              ]
+              idx = len(phases) + 1
+              for comp, tier, layer, title in candidates:
+                  if comp in existing_targets:
+                      continue
+                  phases.append({
+                      "id": f"rbos-{idx:03d}",
+                      "tier": tier,
+                      "layer": layer,
+                      "component": comp,
+                      "title": title,
+                      "goal": title,
+                      "accept": [f"ops-core/verify.sh {comp} exits 0"],
+                      "depends_on": [phases[-1]["id"]] if phases else [],
+                      "status": "pending",
+                      "timeout_min": 120,
+                  })
+                  added.append(comp)
+                  idx += 1
+                  if len(added) >= 3:
+                      break
+          elif track == "app":
+              candidates = [
+                  ("rb-redis", "rb-redis Slice 2: Concurrent TCP listener & multi-client event loop"),
+                  ("rb-express", "rb-express Slice 2: Streaming body parser, CORS & structured error middleware"),
+                  ("rb-proxy", "rb-proxy Slice 2: Round-robin health checks & WebSocket upgrade tunnel"),
+                  ("rb-auth", "rb-auth Slice 2: Argon2/HMAC key rotation & refresh token revocation store"),
+                  ("btop-rb", "btop-rb: Multi-panel CPU/Memory sparkline resource monitor TUI"),
+              ]
+              idx = len(phases) + 1
+              for app_name, title in candidates:
+                  if title in {p.get("title") for p in phases}:
+                      continue
+                  phases.append({
+                      "id": f"app-{idx:03d}",
+                      "app": app_name,
+                      "title": title,
+                      "status": "pending",
+                      "timeout_min": 120,
+                  })
+                  added.append(f"{app_name}:{idx:03d}")
+                  idx += 1
+                  if len(added) >= 3:
+                      break
+          elif track == "rean":
+              candidates = [
+                  ("binomial_theorem", "Translate & Soundness-Audit Theorem: Binomial Expansion Identity"),
+                  ("cauchy_schwarz", "Translate & Soundness-Audit Theorem: Cauchy-Schwarz Inequality"),
+                  ("chinese_remainder", "Translate & Soundness-Audit Theorem: Chinese Remainder Theorem"),
+                  ("lagrange_theorem", "Translate & Soundness-Audit Theorem: Lagrange Subgroup Index Theorem"),
+              ]
+              idx = len(phases) + 1
+              for comp, title in candidates:
+                  if comp in existing_targets:
+                      continue
+                  phases.append({
+                      "id": f"rean-{idx:03d}",
+                      "component": comp,
+                      "title": title,
+                      "goal": f"Add theorems/{comp}.rb and modules/ entry passing verifier invariants",
+                      "accept": [f"ops-core/verify.sh {comp} exits 0"],
+                      "status": "pending",
+                      "timeout_min": 90,
+                  })
+                  added.append(comp)
+                  idx += 1
+                  if len(added) >= 3:
+                      break
+
+          # O(1) round-robin Slice hardening cursor: guarantees min_slices >= 3 before moving to Slice 4..10
+          if track in ("pkg", "app"):
+              from collections import Counter
+              tkey = "package" if track == "pkg" else "app"
+              min_slices = 3
+              max_slices = 10
+              slice_counts = Counter(p.get(tkey) for p in phases if p.get(tkey))
+              completed_base = [p for p in phases if p.get("status") == "completed" and not p.get("is_hardening") and p.get(tkey)]
+              # Never queue hardening for a target that already has pending or
+              # in-progress work: two phases of one package collide on push and one
+              # worker's work is silently lost.
+              busy_targets = {p.get(tkey) for p in phases if p.get(tkey) and p.get("status") in ("pending", "in_progress")}
+              # Keep a 1:1 ratio between slice hardening and new package/app synthesis.
+              harden_quota = max(2, batch_size // 2)
+              harden_picks = []
+              if completed_base:
+                  cur = int(data.get("harden_cursor", 0)) % len(completed_base)
+                  # Pass 1: advance targets < min_slices (prioritize 2->3 so packages reach 3+, then 1->2), then Pass 2: up to max_slices
+                  for target_cap, min_existing in ((min_slices, 2), (min_slices, 1), (max_slices, 1)):
+                      if len(harden_picks) >= harden_quota:
+                          break
+                      checked = 0
+                      while checked < len(completed_base) and len(harden_picks) < harden_quota:
+                          cand = completed_base[(cur + checked) % len(completed_base)]
+                          cname = cand[tkey]
+                          sc = slice_counts[cname]
+                          if min_existing <= sc < target_cap and cname not in {h[0] for h in harden_picks} and cname not in busy_targets:
+                              harden_picks.append((cname, cand.get("concept_id", f"{track}_{cname}"), sc + 1))
+                          checked += 1
+                  data["harden_cursor"] = (cur + max(1, len(harden_picks))) % len(completed_base)
+              def _harden_goal(cname, next_slice):
+                  # A boilerplate goal ("edge cases, error handling") produced
+                  # read-only turns: the worker could not tell what was missing,
+                  # changed nothing, and three such turns retired the phase. Name
+                  # the files that exist so the gap is concrete and checkable.
+                  base = Path("target-repo/packages" if track == "pkg" else "target-repo/apps") / cname
+                  mods = sorted(f.name for f in (base / "src").glob("*.rbl")) if (base / "src").is_dir() else []
+                  tests = sorted(f.name for f in (base / "tests").glob("*.rbl")) if (base / "tests").is_dir() else []
+                  return (
+                      f"Add slice {next_slice} coverage for '{cname}'. Existing modules: {mods[:14]}. "
+                      f"Existing tests: {tests[:14]}. Read those files, then add at least one new "
+                      f"edge-case/failure test per public module that is not already covered, plus the "
+                      f"implementation fixes those tests demand. Never delete a working function or test."
+                  )
+
+              idx = len(phases) + 1
+              for cname, cid, next_slice in harden_picks:
+                  if track == "pkg":
+                      dom_tag = cid.split("_")[0] if "_" in cid else "pkg"
+                      phases.append({
+                          "id": f"pkg-{dom_tag}-{idx:03d}",
+                          "package": cname,
+                          "concept_id": cid,
+                          "is_hardening": True,
+                          "priority": "continuous",
+                          "slice": next_slice,
+                          "title": f"{cname} Slice {next_slice} Hardening: Edge cases, malformed inputs, spec compliance & stress tests",
+                          "goal": _harden_goal(cname, next_slice),
+                          "accept": [f"ops-core/verify.sh {cname} exits 0"],
+                          "status": "pending",
+                          "timeout_min": 90,
+                      })
+                  else:
+                      phases.append({
+                          "id": f"app-{idx:03d}",
+                          "app": cname,
+                          "is_hardening": True,
+                          "priority": "continuous",
+                          "slice": next_slice,
+                          "title": f"{cname} Slice {next_slice} Hardening: Persistence, concurrency, error recovery, CLI completeness & edge-case tests",
+                          "goal": _harden_goal(cname, next_slice),
+                          "accept": [f"ops-core/verify.sh {cname} exits 0"],
+                          "status": "pending",
+                          "timeout_min": 120,
+                      })
+                  added.append(f"{cname}:slice{next_slice}")
+                  idx += 1
+
+          # Dynamic LLM concept synthesis: keep new pkg/app synthesis alive alongside hardening (never freeze to 0)
+          # Fill the rest of the batch with new packages/apps (20-39 target range),
+          # not more rework of already-delivered targets.
+          need_new = min(30, max(0, batch_size - len(added)))
+          if need_new > 0 and track in ("pkg", "app", "rbos", "rean"):
+              import re, shutil, time
+              if not shutil.which("opencode"):
+                  subprocess.run(
+                      ["bash", "-c", "curl -fsSL https://opencode.ai/install | bash"],
+                      stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, check=False
+                  )
+              oc_bin = shutil.which("opencode") or os.path.expanduser("~/.opencode/bin/opencode")
+              if os.path.exists(oc_bin):
+                  def _synth_prompt(want, avoid, rnd):
+                      if track == "pkg":
+                          doms = ["sys", "web", "net", "data", "math", "ai", "crypto", "media", "cli"]
+                          dom_pick = doms[(len(phases) + rnd) % len(doms)] if domain == "all" else domain
+                          excl = [x for x in sorted(existing_targets) if x.startswith(dom_pick + "_")][-25:] + avoid
+                          return (
+                              f"Be fast and output ONLY a valid JSON array (no markdown, no explanation) of {want} new pure-Redblue packages "
+                              f"for domain '{dom_pick}'. Strictly prefer porting battle-proven MIT/Apache-2.0/BSD/ISC packages from Rust (crates.io), Python (PyPI), Go, Node (npm), or C. "
+                              f"Exclude: {json.dumps(excl)}. "
+                              "Each item must be an object with keys: package (lowercase snake_case starting with '{dom_pick}_'), domain ('{dom_pick}'), "
+                              "title (short), port_from (e.g. 'crates.io/semver' or 'PyPI/chardet'), goal (detailed 2-3 sentence spec naming invariants, error handling, and boundary/security edge cases), "
+                              "required_functions (array of 4-6 snake_case functions), accept (array of 3-4 concrete test/edge-case acceptance criteria)."
+                          )
+                      if track == "app":
+                          excl = sorted(existing_targets)[-25:] + avoid
+                          existing_titles = {str(p.get("title") or "").strip() for p in phases}
+                          return (
+                              f"Be fast and output ONLY a valid JSON array (no markdown, no explanation) of {want} new real-world Redblue CLI/TUI/server applications "
+                              f"porting proven MIT/Apache/BSD tools. Exclude: {json.dumps(excl)} and titles: {json.dumps(sorted(existing_titles)[-25:])}. "
+                              "Each item must be an object with keys: app (lowercase snake_case or kebab-case), port_from (upstream open-source tool), title (concise distinct specification), "
+                              "goal (detailed 2-3 sentence architecture/edge-case spec), accept (array of 3-4 concrete acceptance criteria)."
+                          )
+                      if track == "rean":
+                          excl = sorted(existing_targets)[-25:] + avoid
+                          return (
+                              f"Be fast and output ONLY a valid JSON array (no markdown, no explanation) of {want} next formal Lean 4 + Redblue "
+                              f"mathematical theorems for Rean (e.g. Euler totient, AM-GM, Bezout identity, Wilson theorem, Fundamental Theorem of Arithmetic). "
+                              f"Exclude: {json.dumps(excl)}. "
+                              "Each item must be an object with keys: component (lowercase snake_case), title (concise theorem name), "
+                              "goal (statement + proof strategy for lean/<component>.lean and modules/ translator), accept (array of 2-3 concrete criteria)."
+                          )
+                      excl = sorted(existing_targets)[-25:] + avoid
+                      return (
+                          f"Be fast and output ONLY a valid JSON array (no markdown, no explanation) of {want} next bottom-up OS kernel/driver/VFS/userland/QEMU "
+                          f"phases for Redblue OS (rbos). Exclude: {json.dumps(excl)}. "
+                          "Each item must be an object with keys: component (lowercase kebab-case), tier (1 or 2), layer (1..6), title (concise spec), "
+                          "goal (detailed technical spec), accept (array of 2-3 concrete acceptance criteria)."
+                      )
+
+                  raw_out = ""
+                  key_pool = [""]
+                  models = ["opencode/deepseek-v4.1-flash-free", "opencode/big-pickle", "opencode/glm-5.3-flash-free", "opencode/beam-free"]
+                  dec = json.JSONDecoder()
+                  items = []
+                  seen_items = set()
+                  # Ask in small batches. One 30-item JSON array is frequently
+                  # truncated by free models, and a single bad decode used to drop
+                  # the whole batch. Four rounds of up to 10 keep synthesis robust
+                  # inside the 25-minute auditor budget.
+                  deadline = time.time() + int(os.environ.get("AUDITOR_BUDGET_SEC", "1200")) - 120
+                  for _round in range(4):
+                      want = min(10, need_new - len(items))
+                      if want <= 0 or time.time() > deadline:
+                          break
+                      avoid = [str(it.get("package") or it.get("app") or it.get("component") or "") for it in items]
+                      avoid = [a for a in avoid if a][-40:]
+                      prompt = _synth_prompt(want, avoid, _round)
+                      got = []
+                      attempts = 0
+                      for mdl in models:
+                          for ki, k in enumerate(key_pool):
+                              if attempts >= 8 or time.time() > deadline:
+                                  break
+                              attempts += 1
+                              env_k = dict(os.environ)
+                              env_k.pop("OPENCODE_API_KEY", None)
+                              try:
+                                  call_budget = max(60, min(int(os.environ.get("AUDITOR_LLM_TIMEOUT", "300")), int(deadline - time.time())))
+                                  res = subprocess.run([oc_bin, "run", "--model", mdl, prompt], capture_output=True, text=True, timeout=call_budget, env=env_k)
+                                  out_txt = res.stdout or ""
+                                  parsed = []
+                                  for pos in [i for i, ch in enumerate(out_txt) if ch == "["]:
+                                      try:
+                                          val, _ = dec.raw_decode(out_txt[pos:])
+                                          if isinstance(val, list) and val and isinstance(val[0], dict):
+                                              parsed = val
+                                              break
+                                      except Exception:
+                                          continue
+                                  if parsed:
+                                      got = parsed
+                                      raw_out = out_txt
+                                      break
+                                  print(f"[auditor] key#{ki+1} {mdl} rc={res.returncode} len={len(out_txt)}", file=__import__("sys").stderr)
+                              except Exception as ex:
+                                  print(f"[auditor] key#{ki+1} {mdl} err={ex}", file=__import__("sys").stderr)
+                                  continue
+                          if got or attempts >= 8 or time.time() > deadline:
+                              break
+                      if not got:
+                          break
+                      for it in got:
+                          if not isinstance(it, dict):
+                              continue
+                          sig = json.dumps(it, sort_keys=True)
+                          if sig in seen_items:
+                              continue
+                          seen_items.add(sig)
+                          items.append(it)
+                  if items:
+                      idx = len(phases) + 1
+                      pkg_dir = Path("target-repo/packages")
+                      existing_dirs = {p.name for p in pkg_dir.iterdir() if p.is_dir()} if pkg_dir.exists() else set()
+                      indexed_names = {p.stem for p in Path("rb-pkg/index").rglob("*.json")} if Path("rb-pkg/index").exists() else set()
+                      leased_names = {p.stem for p in Path("rb-pkg/leases").glob("*.json")} if Path("rb-pkg/leases").exists() else set()
+                      all_taken = existing_targets | existing_dirs | indexed_names | leased_names
+                      def stem_of(n):
+                          tok_map = {"sim": "similarity", "qs": "querystring", "tmpl": "template", "cfg": "config", "enc": "encode", "dec": "decode", "fmt": "format", "util": "utils"}
+                          drop_sufs = {"parse", "parser", "validate", "validator", "match", "matcher", "checksum", "similarity", "sieve", "codec", "encode", "decode", "format", "formatter", "builder", "utils", "helper", "helpers"}
+                          raw = n.lower().replace("-", "_").replace("query_string", "querystring")
+                          toks = [tok_map.get(t, t) for t in raw.split("_") if t]
+                          if len(toks) > 1:
+                              core = [t[:-1] if len(t) > 3 and t.endswith("s") and not t.endswith("ss") else t for t in toks if t not in drop_sufs]
+                              if not core:
+                                  core = toks
+                              return "".join(sorted(core))
+                          return raw
+                      taken_stems = {stem_of(x) for x in all_taken}
+                      for it in items:
+                          if not isinstance(it, dict):
+                              continue
+                          if track == "pkg":
+                              cname = str(it.get("package", "")).strip().lower()
+                              dom_tag = str(it.get("domain", "data")).strip().lower()
+                              if not re.match(r"^[a-z][a-z0-9_]{2,40}$", cname):
+                                  continue
+                              if cname in all_taken or stem_of(cname) in taken_stems:
+                                  continue
+                              taken_stems.add(stem_of(cname))
+                              all_taken.add(cname)
+                              cid = f"{dom_tag}_{cname}"
+                              if Path(f"rb-pkg/capabilities/{cid}.json").exists():
+                                  continue
+                              reqs = [str(f) for f in (it.get("required_functions") or []) if isinstance(f, str)][:6]
+                              title = str(it.get("title") or cname).strip()
+                              goal_txt = str(it.get("goal") or f"Implement pure-Redblue package '{cname}' ({cid}) with complete boundary/error handling.").strip()
+                              acc_extra = [str(a) for a in (it.get("accept") or []) if isinstance(a, str)][:4]
+                              phases.append({
+                                  "id": f"pkg-{dom_tag}-{idx:03d}",
+                                  "package": cname,
+                                  "concept_id": cid,
+                                  "title": title,
+                                  "goal": goal_txt,
+                                  "accept": [
+                                      f"ops-core/verify.sh {cname} exits 0",
+                                      "Required functions implemented: " + ", ".join(reqs)
+                                  ] + acc_extra,
+                                  "status": "pending",
+                                  "timeout_min": 90
+                              })
+                              tax_file = Path(f"rb-pkg/taxonomy/{dom_tag}.json")
+                              tax_file.parent.mkdir(parents=True, exist_ok=True)
+                              if tax_file.exists():
+                                  try:
+                                      td = json.loads(tax_file.read_text(encoding="utf-8"))
+                                  except Exception:
+                                      td = {"domain": dom_tag, "concepts": []}
+                              else:
+                                  td = {"domain": dom_tag, "concepts": []}
+                              td.setdefault("concepts", []).append({
+                                  "id": cid, "canonical_name": cname, "title": title, "required_functions": reqs
+                              })
+                              tax_file.write_text(json.dumps(td, indent=2) + "\n", encoding="utf-8")
+                              existing_targets.add(cname)
+                              added.append(cname)
+                              idx += 1
+                          elif track == "app":
+                              app_name = str(it.get("app", "")).strip().lower()
+                              title = str(it.get("title") or app_name).strip()
+                              existing_titles = {str(p.get("title") or "").strip() for p in phases}
+                              if not re.match(r"^[a-z][a-z0-9_-]{2,40}$", app_name) or title in existing_titles:
+                                  continue
+                              phases.append({
+                                  "id": f"app-{idx:03d}",
+                                  "app": app_name,
+                                  "title": title,
+                                  "goal": str(it.get("goal") or title).strip(),
+                                  "accept": [f"ops-core/verify.sh {app_name} exits 0"] + [str(a) for a in (it.get("accept") or []) if isinstance(a, str)][:4],
+                                  "status": "pending",
+                                  "timeout_min": 120
+                              })
+                              existing_targets.add(app_name)
+                              added.append(f"{app_name}:{idx:03d}")
+                              idx += 1
+                          elif track == "rbos":
+                              comp = str(it.get("component", "")).strip().lower()
+                              title = str(it.get("title") or comp).strip()
+                              tier = int(it.get("tier") or 2)
+                              layer = int(it.get("layer") or 5)
+                              if not re.match(r"^[a-z][a-z0-9-]{2,40}$", comp) or comp in existing_targets:
+                                  continue
+                              phases.append({
+                                  "id": f"rbos-{idx:03d}", "tier": tier, "layer": layer, "component": comp,
+                                  "title": title, "goal": title, "accept": [f"ops-core/verify.sh {comp} exits 0"],
+                                  "depends_on": [phases[-1]["id"]] if phases else [], "status": "pending", "timeout_min": 120
+                              })
+                              existing_targets.add(comp)
+                              added.append(comp)
+                              idx += 1
+                          elif track == "rean":
+                              comp = str(it.get("component", "")).strip().lower()
+                              title = str(it.get("title") or comp).strip()
+                              if not re.match(r"^[a-z][a-z0-9_]{2,40}$", comp) or comp in existing_targets:
+                                  continue
+                              phases.append({
+                                  "id": f"rean-{idx:03d}", "component": comp, "title": title,
+                                  "goal": str(it.get("goal") or f"Add lean/{comp}.lean, theorems/{comp}.rb and modules/ entry passing verifier invariants").strip(),
+                                  "accept": [f"ops-core/verify.sh {comp} exits 0"] + [str(a) for a in (it.get("accept") or []) if isinstance(a, str)][:3],
+                                  "status": "pending", "timeout_min": 90
+                              })
+                              existing_targets.add(comp)
+                              added.append(comp)
+                              idx += 1
+
+          data["phases"] = phases
+          data["pending"] = sum(1 for p in phases if p.get("status") == "pending")
+          data["completed"] = sum(1 for p in phases if p.get("status") == "completed")
+
+          with open("phases.json", "w", encoding="utf-8", newline="\n") as fh:
+              json.dump(data, fh, indent=2)
+              fh.write("\n")
+
+          print(f"Auditor complete: synthesized {len(added)} new phase(s): {added}", file=__import__("sys").stderr)
+          print(len(added))
+          PY
+          )
+            jq empty phases.json
+            git add phases.json
+            if ! git diff --cached --quiet; then
+              git commit -m "chore(auditor): synthesize domain phases [skip ci]" || true
+              if git push origin main; then
+                break
+              fi
+              sleep 2
+            else
+              break
+            fi
+          done
+          if [ "${ADDED_COUNT:-0}" -gt 0 ]; then
+            if [ "false" = "true" ] && [ -d "rb-pkg/taxonomy" ]; then
+              git -C rb-pkg config user.name "rbops-auditor"
+              git -C rb-pkg config user.email "rbops-bot@users.noreply.github.com"
+              git -C rb-pkg add taxonomy/ || true
+              if ! git -C rb-pkg diff --cached --quiet; then
+                git -C rb-pkg commit -m "chore(taxonomy): register $ADDED_COUNT synthesized concepts [skip ci]" || true
+                git -C rb-pkg pull --rebase origin main || true
+                git -C rb-pkg push origin main || true
+              fi
+            fi
+            echo "Synthesized $ADDED_COUNT new phase(s); waking worker.yml."
+            gh workflow run worker.yml -R "$GITHUB_REPOSITORY" || echo "::warning::Worker dispatch failed (check GH_PAT)."
+          fi

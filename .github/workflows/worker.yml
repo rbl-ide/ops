@@ -6,7 +6,7 @@ on:
   workflow_dispatch:
     inputs:
       worker_id:
-        description: "Worker slot (1..12)"
+        description: "Worker slot (1..6)"
         required: false
         default: "1"
       key_slot:

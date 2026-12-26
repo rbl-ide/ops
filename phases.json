@@ -3,7 +3,7 @@
   "target": "authorss81/rb-ide",
   "locked": false,
   "lock_reason": "Milestone 1.5 lock active. Initiated once rb-pkg manifest stabilizes and rb-apps ships first 3 dogfooding apps.",
-  "pending": 0,
+  "pending": 1,
   "completed": 0,
   "phases": [
     {
@@ -58,13 +58,11 @@
       "id": "ide-005",
       "component": "tree-sitter-redblue",
       "title": "Tree-sitter Redblue grammar and parser bindings for syntax tree queries",
-      "status": "in_progress",
+      "status": "pending",
       "timeout_min": 120,
       "attempts": 0,
-      "deferred_attempts": 597,
-      "reopened_count": 0,
-      "claimed_by": "worker-12",
-      "claimed_at": "2026-12-26T09:40:00Z"
+      "deferred_attempts": 598,
+      "reopened_count": 0
     }
   ]
 }

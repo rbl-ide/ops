@@ -1,0 +1,178 @@
+// Redblue proof witnesses for lean/vscode-client.lean.
+//
+// Each test below is the executable counterpart of a named Lean theorem:
+// state transitions are checked against all constructor cases, format-on-save
+// decisions are checked for each guard, and the document version guard is
+// checked for both fresh and stale responses.
+
+import VscodeClient
+
+test "theorem start_from_stopped_enters_starting"
+    set s to VscodeClient.handle_lifecycle(VscodeClient.new_server(), "startRequested")
+    expect s.state to be "starting"
+end
+
+test "theorem ready_after_start_enters_running"
+    set s to VscodeClient.run_events(VscodeClient.new_server(), ["startRequested", "serverReady"])
+    expect s.state to be "running"
+    expect s.generation to be 1
+end
+
+test "theorem full_shutdown_returns_to_stopped"
+    set s to VscodeClient.run_events(VscodeClient.new_server(), ["startRequested", "serverReady", "stopRequested", "serverExited"])
+    expect s.state to be "stopped"
+end
+
+test "theorem running_ignores_repeated_start"
+    set running to VscodeClient.restart_server(VscodeClient.new_server())
+    set again to VscodeClient.handle_lifecycle(running, "startRequested")
+    expect again.state to be "running"
+    expect again.generation to be running.generation
+end
+
+test "theorem stopping_ignores_repeated_stop"
+    set running to VscodeClient.restart_server(VscodeClient.new_server())
+    set stopping to VscodeClient.handle_lifecycle(running, "stopRequested")
+    set again to VscodeClient.handle_lifecycle(stopping, "stopRequested")
+    expect again.state to be "stopping"
+    expect again.generation to be stopping.generation
+end
+
+test "theorem stopped_cannot_skip_to_running"
+    set s to VscodeClient.handle_lifecycle(VscodeClient.new_server(), "serverReady")
+    expect s.state to be "stopped"
+end
+
+test "theorem stopping_cannot_restart_without_exit"
+    set running to VscodeClient.restart_server(VscodeClient.new_server())
+    set stopping to VscodeClient.handle_lifecycle(running, "stopRequested")
+    set s to VscodeClient.handle_lifecycle(stopping, "startRequested")
+    expect s.state to be "stopping"
+end
+
+test "theorem restart_after_crash_reaches_running"
+    set crashed to VscodeClient.run_events(VscodeClient.restart_server(VscodeClient.new_server()), ["serverExited"])
+    set s to VscodeClient.run_events(crashed, ["startRequested", "serverReady"])
+    expect s.state to be "running"
+    expect s.generation to be 2
+end
+
+test "theorem disabled_setting_never_formats"
+    set config to VscodeClient.new_config(no, 1000, ["redblue"])
+    set server to VscodeClient.restart_server(VscodeClient.new_server())
+    set event to {is_save: yes, language: "redblue", document_version: 1}
+    set d to VscodeClient.format_decision(config, server, event)
+    expect d.should_format to be no
+    expect d.reason to be "disabled"
+end
+
+test "theorem stopped_server_never_formats"
+    set config to VscodeClient.new_config(yes, 1000, ["redblue"])
+    set event to {is_save: yes, language: "redblue", document_version: 1}
+    set d to VscodeClient.format_decision(config, VscodeClient.new_server(), event)
+    expect d.should_format to be no
+    expect d.reason to be "server_not_running"
+end
+
+test "theorem unsupported_language_never_formats"
+    set config to VscodeClient.new_config(yes, 1000, ["redblue"])
+    set server to VscodeClient.restart_server(VscodeClient.new_server())
+    set event to {is_save: yes, language: "markdown", document_version: 1}
+    set d to VscodeClient.format_decision(config, server, event)
+    expect d.should_format to be no
+    expect d.reason to be "unsupported_language"
+end
+
+test "theorem non_save_event_never_formats"
+    set config to VscodeClient.new_config(yes, 1000, ["redblue"])
+    set server to VscodeClient.restart_server(VscodeClient.new_server())
+    set event to {is_save: no, language: "redblue", document_version: 1}
+    set d to VscodeClient.format_decision(config, server, event)
+    expect d.should_format to be no
+    expect d.reason to be "not_save"
+end
+
+test "theorem enabled_supported_save_on_running_server_formats"
+    set config to VscodeClient.new_config(yes, 1000, ["redblue"])
+    set server to VscodeClient.restart_server(VscodeClient.new_server())
+    set event to {is_save: yes, language: "redblue", document_version: 1}
+    set d to VscodeClient.format_decision(config, server, event)
+    expect d.should_format to be yes
+    expect d.reason to be "format"
+    expect d.timeout_ms to be 1000
+end
+
+test "theorem format_decision_implies_enabled_and_supported"
+    set config to VscodeClient.new_config(yes, 1000, ["redblue"])
+    set server to VscodeClient.restart_server(VscodeClient.new_server())
+    set event to {is_save: yes, language: "redblue", document_version: 1}
+    set d to VscodeClient.format_decision(config, server, event)
+    expect d.should_format to be yes
+    expect VscodeClient.language_supported(config, d.language) to be yes
+    expect VscodeClient.server_is_running(server) to be yes
+    expect d.timeout_ms to be 1000
+end
+
+test "theorem current_format_result_applies"
+    set doc to VscodeClient.new_document("file:///t.rbl", 8, "redblue", "before")
+    set res to VscodeClient.new_format_result(8, "after")
+    set updated to VscodeClient.apply_format_result(doc, res)
+    expect updated.content to be "after"
+    expect updated.uri to be doc.uri
+    expect updated.version to be 8
+end
+
+test "theorem stale_format_result_is_ignored"
+    set doc to VscodeClient.new_document("file:///t.rbl", 9, "redblue", "edited")
+    set res to VscodeClient.new_format_result(8, "stale")
+    set updated to VscodeClient.apply_format_result(doc, res)
+    expect updated.content to be "edited"
+    expect updated.uri to be doc.uri
+    expect updated.version to be 9
+end
+
+test "theorem apply_format_preserves_uri_and_version"
+    set doc to VscodeClient.new_document("file:///p.rbl", 11, "redblue", "a")
+    set fresh to VscodeClient.apply_format_result(doc, VscodeClient.new_format_result(11, "b"))
+    set stale to VscodeClient.apply_format_result(doc, VscodeClient.new_format_result(10, "c"))
+    expect fresh.uri to be doc.uri
+    expect fresh.version to be doc.version
+    expect stale.uri to be doc.uri
+    expect stale.version to be doc.version
+end
+
+test "theorem stopped_server_save_is_noop"
+    set config to VscodeClient.new_config(yes, 1000, ["redblue"])
+    set doc to VscodeClient.new_document("file:///n.rbl", 1, "redblue", "unchanged")
+    set res to VscodeClient.new_format_result(1, "changed")
+    set out to VscodeClient.handle_save(config, VscodeClient.new_server(), doc, res)
+    expect out.formatted to be no
+    expect out.stale_discarded to be no
+    expect out.document.content to be "unchanged"
+end
+
+test "theorem enabled_save_applies_current_format_result"
+    set config to VscodeClient.new_config(yes, 1000, ["redblue"])
+    set server to VscodeClient.restart_server(VscodeClient.new_server())
+    set doc to VscodeClient.new_document("file:///f.rbl", 2, "redblue", "old")
+    set res to VscodeClient.new_format_result(2, "new")
+    set out to VscodeClient.handle_save(config, server, doc, res)
+    expect out.formatted to be yes
+    expect out.stale_discarded to be no
+    expect out.document.content to be "new"
+    expect out.document.version to be 2
+    expect out.document.uri to be doc.uri
+end
+
+test "theorem enabled_save_discards_stale_format_result"
+    set config to VscodeClient.new_config(yes, 1000, ["redblue"])
+    set server to VscodeClient.restart_server(VscodeClient.new_server())
+    set doc to VscodeClient.new_document("file:///f.rbl", 3, "redblue", "latest")
+    set res to VscodeClient.new_format_result(2, "stale")
+    set out to VscodeClient.handle_save(config, server, doc, res)
+    expect out.formatted to be no
+    expect out.stale_discarded to be yes
+    expect out.document.content to be "latest"
+    expect out.document.version to be 3
+    expect out.document.uri to be doc.uri
+end

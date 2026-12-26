@@ -1,0 +1,97 @@
+{
+  "name": "redblue-vscode-client",
+  "displayName": "Redblue Language",
+  "description": "VS Code extension client for the Redblue language server: lifecycle management and auto-formatting on save.",
+  "version": "0.1.0",
+  "publisher": "rbl-ide",
+  "license": "MIT",
+  "engines": {
+    "vscode": "^1.85.0"
+  },
+  "categories": [
+    "Programming Languages"
+  ],
+  "activationEvents": [
+    "onLanguage:redblue",
+    "onLanguage:rbl"
+  ],
+  "main": "./out/extension.js",
+  "contributes": {
+    "languages": [
+      {
+        "id": "redblue",
+        "aliases": [
+          "Redblue",
+          "rbl"
+        ],
+        "extensions": [
+          ".rbl",
+          ".redblue"
+        ],
+        "configuration": "./language-configuration.json"
+      }
+    ],
+    "configuration": {
+      "title": "Redblue",
+      "properties": {
+        "redblue.server.path": {
+          "type": "string",
+          "default": "rb",
+          "scope": "machine",
+          "description": "Path to the Redblue language server executable."
+        },
+        "redblue.server.args": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          },
+          "default": [
+            "lsp"
+          ],
+          "scope": "machine",
+          "description": "Arguments passed to the language server."
+        },
+        "redblue.server.startTimeoutMs": {
+          "type": "number",
+          "default": 10000,
+          "minimum": 1,
+          "maximum": 120000,
+          "scope": "machine",
+          "description": "Maximum time to wait for the language server to start."
+        },
+        "redblue.server.stopTimeoutMs": {
+          "type": "number",
+          "default": 5000,
+          "minimum": 1,
+          "maximum": 30000,
+          "scope": "machine",
+          "description": "Maximum time to wait for the language server to stop."
+        },
+        "redblue.formatOnSave": {
+          "type": "boolean",
+          "default": true,
+          "description": "Format Redblue documents with the language server when saving."
+        },
+        "redblue.formatTimeoutMs": {
+          "type": "number",
+          "default": 1000,
+          "minimum": 1,
+          "maximum": 60000,
+          "description": "Maximum time to wait for formatting edits when saving."
+        }
+      }
+    }
+  },
+  "scripts": {
+    "compile": "tsc -p ./",
+    "test": "node --test tests/*.test.mjs"
+  },
+  "dependencies": {
+    "vscode-languageclient": "^9.0.1"
+  },
+  "devDependencies": {
+    "@types/vscode": "^1.85.0",
+    "@types/node": "^20.0.0",
+    "typescript": "^5.3.0"
+  }
+}

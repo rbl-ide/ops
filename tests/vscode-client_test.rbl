@@ -1,0 +1,256 @@
+// Tests for the VS Code client lifecycle and auto-format-on-save model.
+
+import VscodeClient
+
+test "lifecycle: a new client starts stopped with zero generation and exits"
+    set server to VscodeClient.new_server()
+    expect server.state to be "stopped"
+    expect server.generation to be 0
+    expect server.exits to be 0
+    expect VscodeClient.server_is_running(server) to be no
+end
+
+test "lifecycle: start enters starting and ready enters running"
+    set server to VscodeClient.new_server()
+    set starting to VscodeClient.handle_lifecycle(server, "startRequested")
+    expect starting.state to be "starting"
+    expect VscodeClient.server_is_running(starting) to be no
+    set running to VscodeClient.handle_lifecycle(starting, "serverReady")
+    expect running.state to be "running"
+    expect running.generation to be 1
+    expect VscodeClient.server_is_running(running) to be yes
+end
+
+test "lifecycle: stopped server ignores ready and duplicate ready is idempotent"
+    set server to VscodeClient.new_server()
+    expect VscodeClient.handle_lifecycle(server, "serverReady").state to be "stopped"
+    set running to VscodeClient.restart_server(server)
+    set again to VscodeClient.handle_lifecycle(running, "serverReady")
+    expect again.state to be "running"
+    expect again.generation to be 1
+end
+
+test "lifecycle: repeated start while running is a no-op"
+    set running to VscodeClient.restart_server(VscodeClient.new_server())
+    set again to VscodeClient.handle_lifecycle(running, "startRequested")
+    expect again.state to be "running"
+    expect again.generation to be 1
+    expect again.exits to be 0
+end
+
+test "lifecycle: stop moves running and starting to stopping"
+    set running to VscodeClient.restart_server(VscodeClient.new_server())
+    set stopping to VscodeClient.handle_lifecycle(running, "stopRequested")
+    expect stopping.state to be "stopping"
+    expect VscodeClient.server_is_running(stopping) to be no
+
+    set starting to VscodeClient.handle_lifecycle(VscodeClient.new_server(), "startRequested")
+    set stopping2 to VscodeClient.handle_lifecycle(starting, "stopRequested")
+    expect stopping2.state to be "stopping"
+end
+
+test "lifecycle: repeated stop while stopping is idempotent"
+    set running to VscodeClient.restart_server(VscodeClient.new_server())
+    set stopping to VscodeClient.handle_lifecycle(running, "stopRequested")
+    set again to VscodeClient.handle_lifecycle(stopping, "stopRequested")
+    expect again.state to be "stopping"
+    expect again.exits to be 0
+end
+
+test "lifecycle: server exit returns to stopped and counts real exits"
+    set running to VscodeClient.restart_server(VscodeClient.new_server())
+    set stopping to VscodeClient.handle_lifecycle(running, "stopRequested")
+    set stopped to VscodeClient.handle_lifecycle(stopping, "serverExited")
+    expect stopped.state to be "stopped"
+    expect stopped.exits to be 1
+    expect stopped.generation to be 1
+end
+
+test "lifecycle: exit from stopped and unknown events are ignored"
+    set server to VscodeClient.new_server()
+    set same to VscodeClient.handle_lifecycle(server, "serverExited")
+    expect same.state to be "stopped"
+    expect same.exits to be 0
+    set unknown to VscodeClient.handle_lifecycle(server, "mysteryEvent")
+    expect unknown.state to be "stopped"
+    expect unknown.generation to be 0
+    expect unknown.exits to be 0
+end
+
+test "lifecycle: shutdown converges to stopped from every state"
+    set stopped to VscodeClient.new_server()
+    set starting to VscodeClient.handle_lifecycle(stopped, "startRequested")
+    set running to VscodeClient.handle_lifecycle(starting, "serverReady")
+    set stopping to VscodeClient.handle_lifecycle(running, "stopRequested")
+    for each server in [stopped, starting, running, stopping]
+        set done to VscodeClient.shutdown_server(server)
+        expect done.state to be "stopped"
+    end
+end
+
+test "lifecycle: restart converges to running from every state"
+    set stopped to VscodeClient.new_server()
+    set starting to VscodeClient.handle_lifecycle(stopped, "startRequested")
+    set running to VscodeClient.handle_lifecycle(starting, "serverReady")
+    set stopping to VscodeClient.handle_lifecycle(running, "stopRequested")
+    for each server in [stopped, starting, running, stopping]
+        set restarted to VscodeClient.restart_server(server)
+        expect restarted.state to be "running"
+        expect restarted.generation to be server.generation + 1
+    end
+end
+
+test "lifecycle: event list processing matches direct transitions"
+    set server to VscodeClient.new_server()
+    set processed to VscodeClient.run_events(server, ["startRequested", "serverReady", "stopRequested", "serverExited"])
+    expect processed.state to be "stopped"
+    expect processed.generation to be 1
+    expect processed.exits to be 1
+end
+
+test "format: enabled supported save on running server schedules formatting"
+    set server to VscodeClient.restart_server(VscodeClient.new_server())
+    set config to VscodeClient.new_config(yes, 2500, ["redblue", "rbl"])
+    set event to {is_save: yes, language: "redblue", document_version: 7}
+    set decision to VscodeClient.format_decision(config, server, event)
+    expect decision.should_format to be yes
+    expect decision.reason to be "format"
+    expect decision.timeout_ms to be 2500
+    expect decision.language to be "redblue"
+    expect decision.document_version to be 7
+    expect VscodeClient.should_format_on_save(config, server, event) to be yes
+end
+
+test "format: disabled setting blocks formatting"
+    set server to VscodeClient.restart_server(VscodeClient.new_server())
+    set config to VscodeClient.new_config(no, 1000, ["redblue"])
+    set event to {is_save: yes, language: "redblue", document_version: 1}
+    set decision to VscodeClient.format_decision(config, server, event)
+    expect decision.should_format to be no
+    expect decision.reason to be "disabled"
+end
+
+test "format: non-save event is rejected before setting checks"
+    set server to VscodeClient.restart_server(VscodeClient.new_server())
+    set config to VscodeClient.new_config(no, 1000, ["redblue"])
+    set event to {is_save: no, language: "redblue", document_version: 1}
+    set decision to VscodeClient.format_decision(config, server, event)
+    expect decision.should_format to be no
+    expect decision.reason to be "not_save"
+end
+
+test "format: unsupported language is rejected"
+    set server to VscodeClient.restart_server(VscodeClient.new_server())
+    set config to VscodeClient.new_config(yes, 1000, ["redblue"])
+    set event to {is_save: yes, language: "plaintext", document_version: 1}
+    set decision to VscodeClient.format_decision(config, server, event)
+    expect decision.should_format to be no
+    expect decision.reason to be "unsupported_language"
+end
+
+test "format: language support uses the fixed extension language set"
+    set config to VscodeClient.new_config(yes, 1000, ["redblue", "redblue-config", "rbl"])
+    expect VscodeClient.language_supported(config, "redblue") to be yes
+    expect VscodeClient.language_supported(config, "rbl") to be yes
+    expect VscodeClient.language_supported(config, "redblue-config") to be no
+    expect VscodeClient.language_supported(config, "typescript") to be no
+    set empty_config to VscodeClient.new_config(yes, 1000, [])
+    expect VscodeClient.language_supported(empty_config, "rbl") to be yes
+    expect VscodeClient.language_supported(empty_config, "redblue") to be yes
+    expect VscodeClient.language_supported(empty_config, "plaintext") to be no
+end
+
+test "format: server must be running in every non-running state"
+    set config to VscodeClient.new_config(yes, 1000, ["redblue"])
+    set event to {is_save: yes, language: "redblue", document_version: 1}
+    set stopped to VscodeClient.new_server()
+    set starting to VscodeClient.handle_lifecycle(stopped, "startRequested")
+    set running to VscodeClient.handle_lifecycle(starting, "serverReady")
+    set stopping to VscodeClient.handle_lifecycle(running, "stopRequested")
+    for each server in [stopped, starting, stopping]
+        set decision to VscodeClient.format_decision(config, server, event)
+        expect decision.should_format to be no
+        expect decision.reason to be "server_not_running"
+    end
+end
+
+test "formatting: current result replaces content and preserves identity"
+    set server to VscodeClient.restart_server(VscodeClient.new_server())
+    set config to VscodeClient.new_config(yes, 1000, ["redblue"])
+    set doc to VscodeClient.new_document("file:///main.rbl", 4, "redblue", "say 1")
+    set result to VscodeClient.new_format_result(4, "say 1\n")
+    set updated to VscodeClient.apply_format_result(doc, result)
+    expect updated.uri to be "file:///main.rbl"
+    expect updated.version to be 4
+    expect updated.language to be "redblue"
+    expect updated.content to be "say 1\n"
+end
+
+test "formatting: stale result is discarded by version guard"
+    set doc to VscodeClient.new_document("file:///main.rbl", 5, "redblue", "new text")
+    set stale to VscodeClient.new_format_result(4, "old formatted text")
+    set updated to VscodeClient.apply_format_result(doc, stale)
+    expect updated.content to be "new text"
+    expect updated.version to be 5
+    expect updated.uri to be doc.uri
+end
+
+test "formatting: handle_save applies fresh result end to end"
+    set server to VscodeClient.restart_server(VscodeClient.new_server())
+    set config to VscodeClient.new_config(yes, 1500, ["redblue"])
+    set doc to VscodeClient.new_document("file:///a.rbl", 2, "redblue", "to f (x)")
+    set result to VscodeClient.new_format_result(2, "to f(x)")
+    set out to VscodeClient.handle_save(config, server, doc, result)
+    expect out.decision.should_format to be yes
+    expect out.formatted to be yes
+    expect out.stale_discarded to be no
+    expect out.document.content to be "to f(x)"
+    expect out.document.version to be 2
+    expect out.document.uri to be doc.uri
+end
+
+test "formatting: handle_save reports and discards stale response"
+    set server to VscodeClient.restart_server(VscodeClient.new_server())
+    set config to VscodeClient.new_config(yes, 1500, ["redblue"])
+    set doc to VscodeClient.new_document("file:///a.rbl", 3, "redblue", "current")
+    set stale to VscodeClient.new_format_result(2, "obsolete")
+    set out to VscodeClient.handle_save(config, server, doc, stale)
+    expect out.decision.should_format to be yes
+    expect out.formatted to be no
+    expect out.stale_discarded to be yes
+    expect out.document.content to be "current"
+    expect out.document.version to be 3
+end
+
+test "formatting: handle_save is a no-op when disabled or server is down"
+    set config_off to VscodeClient.new_config(no, 1000, ["redblue"])
+    set config_on to VscodeClient.new_config(yes, 1000, ["redblue"])
+    set doc to VscodeClient.new_document("file:///a.rbl", 1, "redblue", "raw")
+    set result to VscodeClient.new_format_result(1, "formatted")
+    set stopped to VscodeClient.new_server()
+
+    set off_out to VscodeClient.handle_save(config_off, VscodeClient.restart_server(stopped), doc, result)
+    expect off_out.formatted to be no
+    expect off_out.decision.reason to be "disabled"
+    expect off_out.document.content to be "raw"
+
+    set down_out to VscodeClient.handle_save(config_on, stopped, doc, result)
+    expect down_out.formatted to be no
+    expect down_out.decision.reason to be "server_not_running"
+    expect down_out.document.content to be "raw"
+end
+
+test "formatting: save after restarting a crashed server still formats"
+    set server to VscodeClient.run_events(VscodeClient.new_server(), ["startRequested", "serverReady", "serverExited"])
+    expect server.state to be "stopped"
+    expect server.exits to be 1
+    set restarted to VscodeClient.restart_server(server)
+    expect restarted.state to be "running"
+    set config to VscodeClient.new_config(yes, 900, ["redblue"])
+    set doc to VscodeClient.new_document("file:///b.rbl", 1, "redblue", "x")
+    set result to VscodeClient.new_format_result(1, "y")
+    set out to VscodeClient.handle_save(config, restarted, doc, result)
+    expect out.formatted to be yes
+    expect out.document.content to be "y"
+    expect out.decision.timeout_ms to be 900
+end

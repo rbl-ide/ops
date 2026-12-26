@@ -1,0 +1,239 @@
+// VscodeClient - VS Code extension client state machine for the Redblue
+// language server.
+//
+// The module mirrors the verified Lean model in lean/vscode-client.lean:
+//
+//   * deterministic server lifecycle management with safe, idempotent handling
+//     of start/ready/stop/exit events and restart/shutdown helpers;
+//   * auto-format-on-save decisions gated by the `formatOnSave` setting,
+//     language registration, save event, and a running server;
+//   * a document-version guard that discards stale formatting responses.
+//
+// It also provides the small `handle_save` workflow that the VS Code extension
+// wires to `workspace.onWillSaveTextDocument` / `textDocument/formatting`.
+
+module VscodeClient
+    to state_stopped()
+        give back "stopped"
+    end
+
+    to state_starting()
+        give back "starting"
+    end
+
+    to state_running()
+        give back "running"
+    end
+
+    to state_stopping()
+        give back "stopping"
+    end
+
+    to event_start()
+        give back "startRequested"
+    end
+
+    to event_ready()
+        give back "serverReady"
+    end
+
+    to event_stop()
+        give back "stopRequested"
+    end
+
+    to event_exit()
+        give back "serverExited"
+    end
+
+    to new_server()
+        give back {state: "stopped", generation: 0, exits: 0}
+    end
+
+    to is_running_state(state)
+        give back state is "running"
+    end
+
+    to server_is_running(server)
+        give back server.state is "running"
+    end
+
+    // Apply one lifecycle event. Unknown events and events that are illegal in
+    // the current state leave the server unchanged, matching `legalStep`.
+    to handle_lifecycle(server, event)
+        set state to server.state
+        set generation to server.generation
+        set exits to server.exits
+
+        if event is "startRequested" then
+            if state is "stopped" then
+                set state to "starting"
+            end
+        else
+            if event is "serverReady" then
+                if state is "starting" then
+                    set state to "running"
+                    set generation to generation + 1
+                end
+            else
+                if event is "stopRequested" then
+                    if state is "running" then
+                        set state to "stopping"
+                    else
+                        if state is "starting" then
+                            set state to "stopping"
+                        end
+                    end
+                else
+                    if event is "serverExited" then
+                        if state is "stopped" then
+                            set exits to exits
+                        else
+                            set state to "stopped"
+                            set exits to exits + 1
+                        end
+                    end
+                end
+            end
+        end
+
+        give back {state: state, generation: generation, exits: exits}
+    end
+
+    to run_events(server, events)
+        set current to server
+        for each event in events
+            set current to handle_lifecycle(current, event)
+        end
+        give back current
+    end
+
+    // Shutdown converges to stopped from every state.
+    to shutdown_server(server)
+        give back run_events(server, ["stopRequested", "serverExited"])
+    end
+
+    // Restart converges to a running server with a fresh generation.
+    to restart_server(server)
+        give back run_events(server, ["stopRequested", "serverExited", "startRequested", "serverReady"])
+    end
+
+    to new_config(format_on_save, timeout_ms, supported_languages)
+        give back {
+            format_on_save: format_on_save,
+            timeout_ms: timeout_ms,
+            supported_languages: supported_languages
+        }
+    end
+
+    // Fixed language set registered by the extension (extension.ts /
+    // SUPPORTED_LANGUAGES in logic.ts). The configured list is retained for
+    // backwards-compatible config shapes but does not widen support.
+    to supported_languages()
+        give back ["redblue", "rbl"]
+    end
+
+    to language_supported(config, language)
+        set supported to no
+        for each candidate in supported_languages()
+            if candidate is language then
+                set supported to yes
+            end
+        end
+        give back supported
+    end
+
+    // Decide whether a text document save should trigger formatting.
+    to format_decision(config, server, event)
+        set should_format to no
+        set reason to "not_save"
+
+        if event.is_save is yes then
+            if config.format_on_save is yes then
+                if language_supported(config, event.language) is yes then
+                    if server.state is "running" then
+                        set should_format to yes
+                        set reason to "format"
+                    else
+                        set reason to "server_not_running"
+                    end
+                else
+                    set reason to "unsupported_language"
+                end
+            else
+                set reason to "disabled"
+            end
+        end
+
+        give back {
+            should_format: should_format,
+            reason: reason,
+            timeout_ms: config.timeout_ms,
+            language: event.language,
+            document_version: event.document_version
+        }
+    end
+
+    to should_format_on_save(config, server, event)
+        set decision to format_decision(config, server, event)
+        give back decision.should_format
+    end
+
+    to new_document(uri, version, language, content)
+        give back {uri: uri, version: version, language: language, content: content}
+    end
+
+    to new_format_result(version, content)
+        give back {version: version, content: content}
+    end
+
+    // Version guard: a formatting result computed against an older document
+    // version is ignored and the current document is returned unchanged.
+    to apply_format_result(document, result)
+        if result.version is document.version then
+            give back {
+                uri: document.uri,
+                version: document.version,
+                language: document.language,
+                content: result.content
+            }
+        end
+        give back document
+    end
+
+    // End-to-end save handler used by the extension's on-save hook.
+    to handle_save(config, server, document, result)
+        set event to {
+            is_save: yes,
+            language: document.language,
+            document_version: document.version
+        }
+        set decision to format_decision(config, server, event)
+
+        if decision.should_format is yes then
+            set fresh to no
+            if result.version is document.version then
+                set fresh to yes
+            end
+            set updated to apply_format_result(document, result)
+            set stale to yes
+            if fresh is yes then
+                set stale to no
+            end
+            give back {
+                document: updated,
+                decision: decision,
+                formatted: fresh,
+                stale_discarded: stale
+            }
+        end
+
+        give back {
+            document: document,
+            decision: decision,
+            formatted: no,
+            stale_discarded: no
+        }
+    end
+
+    export all
+end

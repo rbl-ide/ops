@@ -1,0 +1,4 @@
+// Positive control for test-runner failure propagation verification.
+test "positive control passes"
+  expect 1 + 1 to be 2
+end

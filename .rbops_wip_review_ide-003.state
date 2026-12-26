@@ -1,0 +1,61 @@
+ROUND=3
+> reviewer · deepseek-v4.1-flash-free
+[0m⚙ [0mexecute {"code":"const r = await tools.glob({pattern:\"**/*\", path:\"src\"}); const r2 = await tools.glob({pattern:\"**/*\", path:\"tests\"}); return JSON.stringify({src:r,tests:r2});"} 
+> reviewer · deepseek-v4.1-flash-free
+[0m⚙ [0mexecute {"code":"const r = await tools.glob({pattern:\"**/*textmate*\", path:\".\"}); return JSON.stringify(r);"} 
+> reviewer · deepseek-v4.1-flash-free
+[0m→ [0mRead modules/textmate.rbl 
+[0m→ [0mRead tests/textmate_test.rbl 
+[0m→ [0mRead lean/textmate.lean 
+[0m→ [0mRead theorems/textmate.rbl 
+> reviewer · deepseek-v4.1-flash-free
+[0m→ [0mRead modules/textmate.rbl [90m[offset=246, limit=2000][0m
+> reviewer · deepseek-v4.1-flash-free
+[0m→ [0mRead modules/textmate.rbl [90m[offset=247, limit=1200][0m
+[0m✱ [0mGrep "^to |^end$|^  give back |^  set |^  while |^  if |^  for |^  return " [90min modules/textmate.rbl · 400 matches[0m
+> reviewer · deepseek-v4.1-flash-free
+[0m→ [0mRead modules/textmate.rbl [90m[offset=1447, limit=500][0m
+> reviewer · deepseek-v4.1-flash-free
+**BLOCKER**
+- `lean/textmate.lean:341` (also `:297`, `:282`, `:326`): `hasInterpolationSpanAux`/`hasInterpolationAux` resume scanning after `$` when `scanInterp` returns `none`, so an unbalanced outer span can expose a nested `${b}`. For input `"${ ${b}"` this returns `true`, contradicting both RBL behavior (`modules/textmate.rbl:969-973`, `tests/textmate_test.rbl:626-633`) and the claimed theorem at `lean/textmate.lean:896-898`. The Lean "verified mirror" is therefore unsound/unfaithful; fix the `none` branches to consume/abort the outer span and re-run proofs.
+
+**MAJOR**
+- `modules/textmate.rbl:242-256`, `:275`, `:296-306`, `:1381`: every non-ASCII identifier character calls `unicode_identifier_forbidden()`, rebuilding/scanning a ~70 KB forbidden table via `contains`. At `max_input_length=65536`, a Unicode identifier becomes O(n × table-size) (~hundreds of millions of scalar scans), a practical CPU DoS. Cache/hoist the table once or use bounded codepoint-range checks. Tests only exercise ASCII at max size (`tests/textmate_test.rbl:533-541`).
+- `modules/textmate.rbl:723-737`: `has_balanced_interpolation_content` claims balance but only checks the first `${`, last `}`, and non-empty trimmed interior. Public callers can get `yes` for malformed spans such as `${a}}` or `${ ${b}`. It must actually verify balanced scanning or be renamed/restricted to already-validated spans.
+- `lean/textmate.lean:395-404`, `:423-437` vs `modules/textmate.rbl:385`, `:411-413`, `:433`, `:577-578`: boundary escaping diverges from the "shared contract": Lean `htmlEscape` leaves C0/C1/DEL raw, Lean `jsonEscape` leaves DEL/C1 raw, and Lean escaping has no size/NUL rejection while RBL replaces/rejects them. Add differential tests for controls at both boundaries and align the models.
+- `modules/textmate.rbl:107-121`, `:395-415`, `:560-586` vs contract at `:16-20`: `html_escape` silently replaces NUL/C0/C1 with `&#xfffd;` and both escape APIs return `""` for oversized input instead of an explicit error code; `render_tokens_*` rejects NUL-bearing tokens (`:1195-1200`) while direct `html_escape` accepts them (`tests/textmate_test.rbl:806-820`). Pick one explicit failure contract and test it consistently.
+- `tests/textmate_test.rbl:905-924` and `:533-541`: "linear" tests assert only output counts, use ASCII-only payloads, and never time-bound or exercise max-length Unicode/forbidden-table inputs. Add adversarial timing/operation-count regression coverage for `is_identifier`, `lex_line`, and `find_interpolation_spans` on max-size non-ASCII input.
+
+**Minor/edge**
+- `modules/textmate.rbl:1110-1114`: `interpolate_checked` can return `"ok\t" + max-length output` (max+3 scalars), exceeding `max_input_length()` for downstream validators.
+- `modules/textmate.rbl:1300-1301`: oversized/NUL input to `lex_line` returns a synthetic invalid token with empty text rather than preserving input or an explicit error, unlike most APIs.
+
+NEEDS_MORE_SLICES: Fix Lean unbalanced-span scanner divergence, eliminate Unicode forbidden-table O(n×table) DoS, enforce balanced-span validation, and unify explicit error/escaping contracts with adversarial max-size Unicode/control tests.
+timestamp=2026-12-26T14:51:22.930Z level=INFO run=b6fc7064 message="Sent HTTP response" http.span=100760 role=server http.method=GET http.url=/api/event http.status=200
+timestamp=2026-12-26T14:51:22.937Z level=INFO run=b6fc7064 message="shutdown started" signal=SIGTERM role=cli
+timestamp=2026-12-26T14:51:22.938Z level=INFO run=b6fc7064 message="watcher stopped" path=/home/runner/work/ops/ops/target-repo/.git/HEAD type=file http.span=100878 role=server
+timestamp=2026-12-26T14:51:22.940Z level=INFO run=b6fc7064 message="watcher stopped" path=/home/runner/.config/opencode/skill type=file role=server
+timestamp=2026-12-26T14:51:22.940Z level=INFO run=b6fc7064 message="watcher stopped" path=/home/runner/.config/opencode/skills type=file role=server
+timestamp=2026-12-26T14:51:22.940Z level=INFO run=b6fc7064 message="watcher stopped" path=/home/runner/.opencode/skill type=file role=server
+timestamp=2026-12-26T14:51:22.940Z level=INFO run=b6fc7064 message="watcher stopped" path=/home/runner/.opencode/skills type=file role=server
+timestamp=2026-12-26T14:51:22.942Z level=INFO run=b6fc7064 message="watcher stopped" path=/home/runner/CLAUDE.md type=file role=server
+timestamp=2026-12-26T14:51:22.942Z level=INFO run=b6fc7064 message="watcher stopped" path=/home/runner/AGENTS.md type=file role=server
+timestamp=2026-12-26T14:51:22.942Z level=INFO run=b6fc7064 message="watcher stopped" path=/home/runner/work/CLAUDE.md type=file role=server
+timestamp=2026-12-26T14:51:22.942Z level=INFO run=b6fc7064 message="watcher stopped" path=/home/runner/work/AGENTS.md type=file role=server
+timestamp=2026-12-26T14:51:22.942Z level=INFO run=b6fc7064 message="watcher stopped" path=/home/runner/work/ops/CLAUDE.md type=file role=server
+timestamp=2026-12-26T14:51:22.942Z level=INFO run=b6fc7064 message="watcher stopped" path=/home/runner/work/ops/AGENTS.md type=file role=server
+timestamp=2026-12-26T14:51:22.943Z level=INFO run=b6fc7064 message="watcher stopped" path=/home/runner/work/ops/ops/CLAUDE.md type=file role=server
+timestamp=2026-12-26T14:51:22.943Z level=INFO run=b6fc7064 message="watcher stopped" path=/home/runner/work/ops/ops/AGENTS.md type=file role=server
+timestamp=2026-12-26T14:51:22.943Z level=INFO run=b6fc7064 message="watcher stopped" path=/home/runner/work/ops/ops/target-repo/CLAUDE.md type=file role=server
+timestamp=2026-12-26T14:51:22.943Z level=INFO run=b6fc7064 message="watcher stopped" path=/home/runner/work/ops/ops/target-repo/AGENTS.md type=file role=server
+timestamp=2026-12-26T14:51:22.943Z level=INFO run=b6fc7064 message="watcher stopped" path=/home/runner/.config/opencode/AGENTS.md type=file role=server
+timestamp=2026-12-26T14:51:22.952Z level=INFO run=b6fc7064 message="watcher stopped" path=/etc type=entries http.span=100892 role=server
+timestamp=2026-12-26T14:51:22.952Z level=INFO run=b6fc7064 message="watcher stopped" path=/ type=entries http.span=100892 role=server
+timestamp=2026-12-26T14:51:22.953Z level=INFO run=b6fc7064 message="watcher stopped" path=/home type=entries http.span=100893 role=server
+timestamp=2026-12-26T14:51:22.953Z level=INFO run=b6fc7064 message="watcher stopped" path=/home/runner type=entries http.span=100893 role=server
+timestamp=2026-12-26T14:51:22.953Z level=INFO run=b6fc7064 message="watcher stopped" path=/home/runner/work type=entries http.span=100893 role=server
+timestamp=2026-12-26T14:51:22.953Z level=INFO run=b6fc7064 message="watcher stopped" path=/home/runner/work/ops type=entries http.span=100893 role=server
+timestamp=2026-12-26T14:51:22.953Z level=INFO run=b6fc7064 message="watcher stopped" path=/home/runner/work/ops/ops type=entries http.span=100893 role=server
+timestamp=2026-12-26T14:51:22.953Z level=INFO run=b6fc7064 message="watcher stopped" path=/home/runner/work/ops/ops/target-repo type=entries http.span=100893 role=server
+timestamp=2026-12-26T14:51:22.953Z level=INFO run=b6fc7064 message="watcher stopped" path=/home/runner/.config/opencode type=directory http.span=100893 role=server
+timestamp=2026-12-26T14:51:22.957Z level=INFO run=b6fc7064 message="watcher stopped" path=/home/runner/.opencode type=directory http.span=100897 role=server

@@ -1,0 +1,225 @@
+import textmate
+
+// Redblue translation of the verified Lean 4 TextMate model in
+// lean/textmate.lean. These tests mirror the general invariants (not only
+// fixed literals): string-literal balance, comment trimming, interpolation
+// escaping/balance, output escaping, and single-pass replacement.
+
+test "keyword_set"
+  set words to textmate.keywords()
+  expect "set" is in words to be yes
+  expect "if" is in words to be yes
+  expect "greeting" is in words to be no
+  expect textmate.is_keyword("return") to be yes
+  expect textmate.is_keyword(nothing) to be no
+end
+
+test "comment_detect_and_trim"
+  set marker to "$" + "{"
+  expect textmate.is_comment("  // redblue note") to be yes
+  expect textmate.is_comment("say \"hello\"") to be no
+  expect textmate.is_comment("// " + marker + "name}") to be yes
+  expect textmate.has_interpolation("// " + marker + "name}") to be no
+end
+
+test "string_literal_balance"
+  expect textmate.is_string_literal("\"ok\"") to be yes
+  expect textmate.is_string_literal("\"a\\\"b\"") to be yes
+  expect textmate.is_string_literal("\"a\" + \"b\"") to be no
+  expect textmate.is_string_literal("\"abc\\\"") to be no
+end
+
+test "interpolation_balance_and_escape"
+  set marker to "$" + "{"
+  expect textmate.has_interpolation("say \"hi " + marker + "name}\"") to be yes
+  expect textmate.has_interpolation("say \"hi name\"") to be no
+  expect textmate.has_interpolation(marker + "name") to be no
+  expect textmate.has_interpolation("\\" + marker + "name}") to be no
+  expect textmate.has_interpolation("// " + marker + "name}") to be no
+end
+
+test "interpolation_prefix_preservation_and_literal_replacement"
+  set marker to "$" + "{"
+  set source to "x" + marker + "name}"
+  expect textmate.interpolate(source, "name", "A") to be "xA"
+  expect textmate.interpolate(source, "name", "$& $1 \\1") to be "x$& $1 \\1"
+  expect textmate.interpolate(source, "name", marker + "b}") to be "x" + marker + "b}"
+  expect textmate.interpolate_checked(source, "missing", "A") to be "error:missing_placeholder"
+end
+
+test "number_and_context_equivalence"
+  expect textmate.is_number("1.") to be yes
+  expect textmate.is_number(".5") to be no
+  expect textmate.is_number("1.2.3") to be no
+  expect textmate.is_number("42") to be yes
+  expect textmate.classify_token("1.25") to be "constant.numeric.redblue"
+  expect textmate.classify_token("café") to be "identifier.redblue"
+  expect textmate.classify_token("+") to be "keyword.operator.redblue"
+  set marker to "$" + "{"
+  set commented to textmate.lex_line(marker + "x // }\n} tail")
+  expect textmate.token_scope(commented[0]) to be "meta.interpolation.redblue"
+  expect contains(textmate.render_tokens_json(commented), "\\n") to be yes
+end
+
+test "escaping_boundary_invariants"
+  set escaped to textmate.html_escape("<script>\"&'")
+  expect contains(escaped, "<") to be no
+  expect contains(escaped, ">") to be no
+  expect contains(escaped, "\"") to be no
+  set json to textmate.json_escape("\"\\<>&\n")
+  expect textmate.json_escape("\"") to be "\\\""
+  expect contains(json, "<") to be no
+  expect contains(json, ">") to be no
+  expect contains(json, "&") to be no
+  expect contains(json, "\n") to be no
+end
+
+test "multiline comments and safe control escaping"
+  set marker to "$" + "{"
+  set multi to "// " + marker + "ignored}\n" + marker + "name}"
+  expect textmate.interpolate(multi, "name", "Ada") to be "// " + marker + "ignored}\nAda"
+  expect textmate.json_escape("\u0001\u001f\u2028") to be "\\u0001\\u001f\\u2028"
+end
+
+
+test "differential_scanner_invariants"
+  set marker to "$" + "{"
+  set samples to [
+    "", "plain text", "// " + marker + "ignored}",
+    "\"hi " + marker + "name}\"", "\\" + marker + "name}",
+    "\\" + "\\" + marker + "name}", marker + "a + " + marker + "b}}",
+    "变量 = \"你好 😀\" // café", "<script>alert('x')</script>",
+    "\"line\nbreak", marker + "unclosed"
+  ]
+  for each sample in samples
+    set matches to textmate.find_interpolation_spans(sample)
+    set expected_has_interpolation to (length of matches > 0)
+    expect textmate.has_interpolation(sample) to be expected_has_interpolation
+    set tokens to textmate.lex_line(sample)
+    set joined to ""
+    for each token in tokens
+      set joined to joined + textmate.token_text(token)
+    end
+    expect joined to be sample
+    set html to textmate.render_tokens_html(tokens)
+    expect contains(html, "<script>") to be no
+    set json to textmate.render_tokens_json(tokens)
+    expect contains(json, "<") to be no
+    expect contains(json, ">") to be no
+    expect contains(json, "&") to be no
+  end
+end
+
+test "nested_interpolation_and_replacement_boundary"
+  set marker to "$" + "{"
+  set nested to marker + "a + " + marker + "b}}"
+  set tokens to textmate.lex_line(nested)
+  expect textmate.token_scope(tokens[0]) to be "meta.interpolation.redblue"
+  expect textmate.interpolate(nested, "b", "B") to be nested
+  expect textmate.interpolate_checked(nested, "b", "B") to be "error:missing_placeholder"
+  expect textmate.interpolate_checked(nested, "b", "a\u0000b") to be "error:embedded_nul"
+  expect textmate.interpolate_checked(nothing, "b", "B") to be "error:not_text"
+  expect textmate.interpolate_checked(nested, "1bad", "B") to be "error:invalid_variable"
+end
+
+test "expr_escape_and_line_comment_boundaries"
+  set marker to "$" + "{"
+  set escaped_brace to marker + "a\\}}"
+  expect textmate.has_interpolation(escaped_brace) to be yes
+  expect textmate.find_interpolation_spans(escaped_brace) to be [[0, 6]]
+  expect textmate.has_interpolation(marker + "a\\}") to be no
+  set lines to "// " + marker + "ignored}\n" + marker + "name}"
+  expect textmate.has_interpolation(lines) to be yes
+  expect textmate.interpolate(lines, "name", "Ada") to be "// " + marker + "ignored}\nAda"
+end
+
+test "control_character_escaping_invariants"
+  set marker to "$" + "{"
+  expect textmate.json_escape("\u0000") to be "error:embedded_nul"
+  set raw to "\u0001\u0007\u0008\u000b\u000c\u001f\u2028\u2029"
+  set escaped to textmate.json_escape(raw)
+  expect escaped to be "\\u0001\\u0007\\b\\u000b\\f\\u001f\\u2028\\u2029"
+  expect contains(escaped, "\u0001") to be no
+  expect contains(escaped, "\u001f") to be no
+  expect contains(escaped, "\u2028") to be no
+  set stripped to textmate.json_escape(marker + "x} <tag> &")
+  expect contains(stripped, "<") to be no
+  expect contains(stripped, ">") to be no
+  expect contains(stripped, "&") to be no
+end
+
+test "bounded_input_contract"
+  set marker to "$" + "{"
+  set line to "a"
+  while length of line < 4000
+    set line to line + line
+  end
+  expect textmate.validate_text(line) to be "ok"
+  set huge to line
+  while length of huge <= textmate.max_input_length()
+    set huge to huge + huge
+  end
+  expect textmate.validate_text(huge) to be "error:input_too_large"
+  expect textmate.has_interpolation(huge) to be no
+  expect textmate.is_identifier(nothing) to be no
+  expect textmate.is_identifier("@bad") to be no
+  expect textmate.is_identifier("café_1") to be yes
+  set tokens to textmate.lex_line(marker + "x // }\n} tail")
+  expect textmate.token_scope(tokens[0]) to be "meta.interpolation.redblue"
+end
+
+
+test "balanced_nested_string_literal_and_helper_guards"
+  set marker to "$" + "{"
+  set nested_lit to "\"pre " + marker + "a + " + marker + "b}} post\""
+  expect textmate.is_string_literal(nested_lit) to be yes
+  expect textmate.has_interpolation(nested_lit) to be yes
+  expect textmate.is_string_literal("\"" + marker + "}") to be no
+  expect textmate.interpolate(nested_lit, "b", "B") to be nested_lit
+  expect textmate.interpolate_checked(nested_lit, "b", "B") to be "error:missing_placeholder"
+  expect textmate.scan_interpolation_end(nothing, 0) to be -1
+  expect textmate.simple_interpolation_stop(nothing, 0) to be -1
+  expect textmate.lex_string(nothing, 0)[0] to be -1
+  expect textmate.is_comment("\u00a0// unicode ws") to be yes
+end
+
+test "classify_and_render_contract"
+  set marker to "$" + "{"
+  expect textmate.classify_token("\"hello\"") to be "string.quoted.double.redblue"
+  expect textmate.classify_token(marker + "name}") to be "meta.interpolation.redblue"
+  expect textmate.classify_token(marker + "a + " + marker + "b}}") to be "meta.interpolation.redblue"
+  expect textmate.classify_token(marker + "}") to be "invalid.illegal.redblue"
+  expect textmate.highlight_token("<b>") to be "&lt;b&gt;"
+  expect textmate.highlight_token(nothing) to be ""
+  expect textmate.render_tokens_html(nothing) to be ""
+  expect textmate.render_tokens_json(nothing) to be "[]"
+end
+
+test "stateful lexer and explicit trim contract"
+  set marker to "$" + "{"
+  expect textmate.trim_line(" \t\u00a0\u3000// note\u2028") to be "// note"
+  expect textmate.is_comment(textmate.trim_line(" \t\u00a0// note") + " ") to be yes
+  expect textmate.lex_line("set x = 42 // " + marker + "ignored}")[0] to be textmate.encode_token("keyword.control.redblue", "set")
+  expect textmate.classify_token("// " + marker + "ignored}") to be "comment.line.redblue"
+  expect textmate.classify_token("// note\nx") to be "invalid.illegal.redblue"
+  expect textmate.classify_token("  \u00a0") to be "source.redblue"
+  expect textmate.classify_token("\"hi " + marker + "name}\"") to be "invalid.illegal.redblue"
+  expect textmate.classify_token(marker + "name}") to be "meta.interpolation.redblue"
+  expect textmate.is_control_char("\u009f") to be yes
+  expect textmate.is_identifier("\u009fx") to be no
+  expect contains(textmate.html_escape("'"), "'") to be no
+  expect contains(textmate.json_escape("\r"), "\r") to be no
+end
+
+test "lean general invariant differential checks"
+  expect textmate.validate_text("safe") to be "ok"
+  expect textmate.validate_text("a\u0000b") to be "error:embedded_nul"
+  set marker to "$" + "{"
+  expect textmate.is_interpolation_atom(marker + "name}") to be yes
+  expect textmate.is_interpolation_atom(marker + "a + b}") to be yes
+  expect textmate.is_interpolation_atom("// " + marker + "name}") to be no
+  expect textmate.is_interpolation_atom(marker + "}") to be no
+  expect textmate.is_interpolation_atom(marker + "name} tail") to be no
+end
+
+print "textmate theorems verified"

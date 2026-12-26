@@ -1,0 +1,5 @@
+// Negative control: this assertion MUST fail so a runner returning exit 0 on
+// a failed expectation is detected immediately.
+test "negative control must fail"
+  expect 1 + 1 to be 3
+end

@@ -1,0 +1,888 @@
+// Tree-sitter Redblue: parser node bindings and syntax tree query engine.
+//
+// This module mirrors the formal model in lean/tree-sitter-redblue.lean:
+// trees are flat document-ordered lists of byte-ranged nodes and queries are
+// pattern filters over those nodes.  Patterns compose with both/either.
+//
+// The implementation is hardened for untrusted syntax trees and query
+// patterns: constructors return fresh values, validators are total and never
+// crash on malformed inputs, and pattern evaluation is iterative with explicit
+// depth/node budgets and short-circuiting rather than unbounded recursion.
+//
+// Redblue variable bindings are dynamically scoped across calls, so every
+// function below uses a unique local prefix to avoid clobbering callers.
+
+module TreeSitterRedblue
+    constant PATTERN_ANY to "any"
+    constant PATTERN_NAMED to "named"
+    constant PATTERN_ANONYMOUS to "anonymous"
+    constant PATTERN_BOTH to "both"
+    constant PATTERN_EITHER to "either"
+
+    // Hard bounds that keep adversarial patterns and trees from exhausting the VM.
+    constant MAX_PATTERN_DEPTH to 128
+    constant MAX_PATTERN_NODES to 1024
+    constant MAX_TREE_NODES to 10000
+    constant MAX_BYTE_OFFSET to 2147483647
+
+    to whole_nonnegative(value)
+        if is_number(value) is no then
+            give back no
+        end
+        if (value is yes) or (value is no) then
+            give back no
+        end
+        // Reject NaN/Infinity: NaN fails self-equality in some runtimes and
+        // infinity fails finite arithmetic/range checks; guard explicitly.
+        if (value is value) is no then
+            give back no
+        end
+        try
+            if (value - value) != 0 then
+                give back no
+            end
+            if (value * 0) != 0 then
+                give back no
+            end
+            // Infinity can slip through some runtimes; it will not equal itself after finite ops.
+            set tsr_wn_plus_one to value + 1
+            if tsr_wn_plus_one is value then
+                give back no
+            end
+        catch error
+            give back no
+        end
+        if value < 0 then
+            give back no
+        end
+        if value > MAX_BYTE_OFFSET then
+            give back no
+        end
+        // Reject fractional values. Prefer integer-aware checks when available.
+        try
+            set tsr_wn_is_int to math.is_integer(value)
+            if tsr_wn_is_int is yes then
+                give back yes
+            end
+            if tsr_wn_is_int is no then
+                give back no
+            end
+        catch error
+            // Fall through to floor-based check.
+        end
+        try
+            set tsr_wn_floor to math.floor(value)
+        catch error
+            // Conservative fallback: reject when floor is unavailable.
+            give back no
+        end
+        if (tsr_wn_floor is tsr_wn_floor) is no then
+            give back no
+        end
+        if tsr_wn_floor != value then
+            give back no
+        end
+        if value - tsr_wn_floor != 0 then
+            give back no
+        end
+        give back yes
+    end
+
+    to copy_node(n)
+        if is_record(n) is no then
+            give back n
+        end
+        give back {
+            id: n.id,
+            kind: n.kind,
+            named: n.named,
+            start_byte: n.start_byte,
+            end_byte: n.end_byte
+        }
+    end
+
+    to node(id, kind, named, start_byte, end_byte)
+        give back {
+            id: id,
+            kind: kind,
+            named: named,
+            start_byte: start_byte,
+            end_byte: end_byte
+        }
+    end
+
+    to tree(nodes, source)
+        set tsr_tree_nodes to nodes
+        if is_list(nodes) is yes then
+            set tsr_tree_nodes to list.map(nodes, to (tsr_tree_item) give back copy_node(tsr_tree_item) end)
+        end
+        set tsr_tree_source to source
+        if is_list(source) is yes then
+            set tsr_tree_source to list.map(source, to (tsr_tree_byte) give back tsr_tree_byte end)
+        end
+        give back {nodes: tsr_tree_nodes, source: tsr_tree_source}
+    end
+
+    to tree_with_source(nodes, source)
+        give back tree(nodes, source)
+    end
+
+    to any_pattern()
+        give back {tag: PATTERN_ANY}
+    end
+
+    to named_pattern(kind)
+        give back {tag: PATTERN_NAMED, kind: kind}
+    end
+
+    to anonymous_pattern(kind)
+        give back {tag: PATTERN_ANONYMOUS, kind: kind}
+    end
+
+    to both_pattern(left, right)
+        give back {tag: PATTERN_BOTH, left: left, right: right}
+    end
+
+    to either_pattern(left, right)
+        give back {tag: PATTERN_EITHER, left: left, right: right}
+    end
+
+    to span_valid(candidate)
+        if is_record(candidate) is no then
+            give back no
+        end
+        set tsr_span_start to candidate.start_byte
+        set tsr_span_end to candidate.end_byte
+        if whole_nonnegative(tsr_span_start) is no then
+            give back no
+        end
+        if whole_nonnegative(tsr_span_end) is no then
+            give back no
+        end
+        if tsr_span_start <= tsr_span_end then
+            give back yes
+        end
+        give back no
+    end
+
+    to node_valid(candidate)
+        if is_record(candidate) is no then
+            give back no
+        end
+        if whole_nonnegative(candidate.id) is no then
+            give back no
+        end
+        set tsr_node_kind to candidate.kind
+        if is_text(tsr_node_kind) is no then
+            give back no
+        end
+        if length(tsr_node_kind) is 0 then
+            give back no
+        end
+        set tsr_node_named to candidate.named
+        if not (tsr_node_named is yes) and not (tsr_node_named is no) then
+            give back no
+        end
+        if span_valid(candidate) is no then
+            give back no
+        end
+        give back yes
+    end
+
+    to pattern_valid(pattern)
+        if is_record(pattern) is no then
+            give back no
+        end
+        // Bounded iterative walk. Cycles/self-references and adversarial DAG
+        // explosion are rejected by explicit depth/node budgets (no hang).
+        set tsr_pv_stack to [{p: pattern, d: 0}]
+        set tsr_pv_seen_count to 0
+        while length(tsr_pv_stack) > 0
+            set tsr_pv_last to length(tsr_pv_stack) - 1
+            set tsr_pv_item to tsr_pv_stack[tsr_pv_last]
+            set tsr_pv_stack to take(tsr_pv_stack, tsr_pv_last)
+            set tsr_pv_depth to tsr_pv_item.d
+            if tsr_pv_depth > MAX_PATTERN_DEPTH then
+                give back no
+            end
+            set tsr_pv_seen_count to tsr_pv_seen_count + 1
+            if tsr_pv_seen_count > MAX_PATTERN_NODES then
+                give back no
+            end
+            set tsr_pv_p to tsr_pv_item.p
+            if is_record(tsr_pv_p) is no then
+                give back no
+            end
+            set tsr_pv_tag to tsr_pv_p.tag
+            if tsr_pv_tag is PATTERN_ANY then
+                // Leaf: no child fields are required.
+            else if (tsr_pv_tag is PATTERN_NAMED) or (tsr_pv_tag is PATTERN_ANONYMOUS) then
+                set tsr_pv_kind to tsr_pv_p.kind
+                if is_text(tsr_pv_kind) is no then
+                    give back no
+                end
+                if length(tsr_pv_kind) is 0 then
+                    give back no
+                end
+            else if (tsr_pv_tag is PATTERN_BOTH) or (tsr_pv_tag is PATTERN_EITHER) then
+                set tsr_pv_left to tsr_pv_p.left
+                set tsr_pv_right to tsr_pv_p.right
+                if is_record(tsr_pv_left) is no then
+                    give back no
+                end
+                if is_record(tsr_pv_right) is no then
+                    give back no
+                end
+                // Direct self-cycle guard.
+                if tsr_pv_left is tsr_pv_p then
+                    give back no
+                end
+                if tsr_pv_right is tsr_pv_p then
+                    give back no
+                end
+                // Depth/node budget bounds any deeper cycle; shared DAGs remain valid.
+                set tsr_pv_stack to chain(tsr_pv_stack, [
+                    {p: tsr_pv_left, d: tsr_pv_depth + 1},
+                    {p: tsr_pv_right, d: tsr_pv_depth + 1}
+                ])
+            else
+                give back no
+            end
+        end
+        give back yes
+    end
+
+    to eval_pattern_loop_body(root, node)
+        // Internal continuation-loop body. Only call after pattern_valid(root)
+        // and node_valid(node) succeeded; it still enforces depth/node budgets
+        // and rejects unknown tags or malformed composite fields defensively.
+        // Explicit continuation stack: {p, d, state}.  State 0 evaluates a
+        // pattern, state 1 combines the left branch of both, state 2 combines
+        // the left branch of either.  The right branch is pushed only when the
+        // left branch did not decide the answer, so both/either short-circuit.
+        set tsr_ep_frames to [{p: root, d: 0, state: 0}]
+        set tsr_ep_values to []
+        set tsr_ep_visited to 0
+        while length(tsr_ep_frames) > 0
+            set tsr_ep_last to length(tsr_ep_frames) - 1
+            set tsr_ep_frame to tsr_ep_frames[tsr_ep_last]
+            set tsr_ep_frames to take(tsr_ep_frames, tsr_ep_last)
+            set tsr_ep_depth to tsr_ep_frame.d
+            if tsr_ep_depth > MAX_PATTERN_DEPTH then
+                reject("TreeSitterRedblue: pattern exceeds maximum depth")
+            end
+            if tsr_ep_frame.state is 0 then
+                set tsr_ep_visited to tsr_ep_visited + 1
+                if tsr_ep_visited > MAX_PATTERN_NODES then
+                    reject("TreeSitterRedblue: pattern exceeds evaluation node budget")
+                end
+                set tsr_ep_p to tsr_ep_frame.p
+                if is_record(tsr_ep_p) is no then
+                    reject("TreeSitterRedblue: invalid pattern node")
+                end
+                // General cycles are bounded by depth/node budgets (no hang).
+                // (Do not reject shared DAG nodes by identity.)
+                set tsr_ep_tag to tsr_ep_p.tag
+                if tsr_ep_tag is PATTERN_ANY then
+                    set tsr_ep_values to chain(tsr_ep_values, [yes])
+                else if tsr_ep_tag is PATTERN_NAMED then
+                    set tsr_ep_kind to tsr_ep_p.kind
+                    if not (is_text(tsr_ep_kind) is yes) then
+                        reject("TreeSitterRedblue: invalid pattern kind")
+                    end
+                    if length(tsr_ep_kind) is 0 then
+                        reject("TreeSitterRedblue: invalid pattern kind")
+                    end
+                    if (node.named is yes) and (node.kind is tsr_ep_kind) then
+                        set tsr_ep_values to chain(tsr_ep_values, [yes])
+                    else
+                        set tsr_ep_values to chain(tsr_ep_values, [no])
+                    end
+                else if tsr_ep_tag is PATTERN_ANONYMOUS then
+                    set tsr_ep_kind to tsr_ep_p.kind
+                    if not (is_text(tsr_ep_kind) is yes) then
+                        reject("TreeSitterRedblue: invalid pattern kind")
+                    end
+                    if length(tsr_ep_kind) is 0 then
+                        reject("TreeSitterRedblue: invalid pattern kind")
+                    end
+                    if (node.named is no) and (node.kind is tsr_ep_kind) then
+                        set tsr_ep_values to chain(tsr_ep_values, [yes])
+                    else
+                        set tsr_ep_values to chain(tsr_ep_values, [no])
+                    end
+                else if tsr_ep_tag is PATTERN_BOTH then
+                    if (is_record(tsr_ep_p.left) is no) or (is_record(tsr_ep_p.right) is no) then
+                        reject("TreeSitterRedblue: invalid pattern node")
+                    end
+                    if (tsr_ep_p.left is tsr_ep_p) or (tsr_ep_p.right is tsr_ep_p) then
+                        reject("TreeSitterRedblue: cyclic pattern")
+                    end
+                    set tsr_ep_frames to chain(tsr_ep_frames, [{p: tsr_ep_p, d: tsr_ep_depth, state: 1}])
+                    set tsr_ep_frames to chain(tsr_ep_frames, [{p: tsr_ep_p.left, d: tsr_ep_depth + 1, state: 0}])
+                else if tsr_ep_tag is PATTERN_EITHER then
+                    if (is_record(tsr_ep_p.left) is no) or (is_record(tsr_ep_p.right) is no) then
+                        reject("TreeSitterRedblue: invalid pattern node")
+                    end
+                    if (tsr_ep_p.left is tsr_ep_p) or (tsr_ep_p.right is tsr_ep_p) then
+                        reject("TreeSitterRedblue: cyclic pattern")
+                    end
+                    set tsr_ep_frames to chain(tsr_ep_frames, [{p: tsr_ep_p, d: tsr_ep_depth, state: 2}])
+                    set tsr_ep_frames to chain(tsr_ep_frames, [{p: tsr_ep_p.left, d: tsr_ep_depth + 1, state: 0}])
+                else
+                    reject("TreeSitterRedblue: unknown pattern tag")
+                end
+            else if tsr_ep_frame.state is 1 then
+                set tsr_ep_vlast to length(tsr_ep_values) - 1
+                set tsr_ep_left_result to tsr_ep_values[tsr_ep_vlast]
+                set tsr_ep_values to take(tsr_ep_values, tsr_ep_vlast)
+                if tsr_ep_left_result is no then
+                    set tsr_ep_values to chain(tsr_ep_values, [no])
+                else
+                    set tsr_ep_frames to chain(tsr_ep_frames, [{p: tsr_ep_frame.p.right, d: tsr_ep_depth + 1, state: 0}])
+                end
+            else if tsr_ep_frame.state is 2 then
+                set tsr_ep_vlast to length(tsr_ep_values) - 1
+                set tsr_ep_left_result to tsr_ep_values[tsr_ep_vlast]
+                set tsr_ep_values to take(tsr_ep_values, tsr_ep_vlast)
+                if tsr_ep_left_result is yes then
+                    set tsr_ep_values to chain(tsr_ep_values, [yes])
+                else
+                    set tsr_ep_frames to chain(tsr_ep_frames, [{p: tsr_ep_frame.p.right, d: tsr_ep_depth + 1, state: 0}])
+                end
+            else
+                reject("TreeSitterRedblue: invalid pattern evaluation state")
+            end
+        end
+        if length(tsr_ep_values) != 1 then
+            reject("TreeSitterRedblue: malformed pattern evaluation")
+        end
+        give back tsr_ep_values[0]
+    end
+
+    to eval_pattern_loop_bounded(root, node)
+        // Bounded evaluator for a pattern/node pair. Callers normally validate
+        // upfront, but this exported entry point validates both anyway so
+        // direct calls with malformed values or skipped malformed branches can
+        // never silently succeed.
+        if pattern_valid(root) is no then
+            reject("TreeSitterRedblue: invalid pattern")
+        end
+        if node_valid(node) is no then
+            reject("TreeSitterRedblue: invalid node")
+        end
+        give back eval_pattern_loop_body(root, node)
+    end
+
+    to eval_pattern_loop_validated(root, node)
+        // Public bounded evaluator entry point: validate the complete pattern
+        // (including short-circuited branches) and the node before evaluating.
+        if pattern_valid(root) is no then
+            reject("TreeSitterRedblue: invalid pattern")
+        end
+        if node_valid(node) is no then
+            reject("TreeSitterRedblue: invalid node")
+        end
+        give back eval_pattern_loop_bounded(root, node)
+    end
+
+    to eval_pattern_loop_core(root, node)
+        // Internal bounded evaluator.  Validate the full pattern and node
+        // first (including branches that short-circuit) so malformed input can
+        // never silently become a non-match, even via direct calls.
+        if pattern_valid(root) is no then
+            reject("TreeSitterRedblue: invalid pattern")
+        end
+        if node_valid(node) is no then
+            reject("TreeSitterRedblue: invalid node")
+        end
+        give back eval_pattern_loop_bounded(root, node)
+    end
+
+    to eval_pattern_loop(root, node)
+        // Exported bounded evaluator entry point: validate the full pattern
+        // upfront so malformed branches cannot be hidden behind short-circuiting.
+        if pattern_valid(root) is no then
+            reject("TreeSitterRedblue: invalid pattern")
+        end
+        give back eval_pattern_loop_core(root, node)
+    end
+
+    to eval_pattern_prevalidated(root, node)
+        // Validate the full pattern upfront (including branches that may be
+        // skipped by short-circuiting) before running the bounded loop.
+        if pattern_valid(root) is no then
+            reject("TreeSitterRedblue: invalid pattern")
+        end
+        give back eval_pattern_loop_core(root, node)
+    end
+
+    to eval_pattern_validated(root, node)
+        // Exported low-level entry point: validate the whole pattern upfront
+        // (including branches that short-circuit during evaluation) and
+        // validate the node before evaluating.
+        if pattern_valid(root) is no then
+            reject("TreeSitterRedblue: invalid pattern")
+        end
+        if node_valid(node) is no then
+            reject("TreeSitterRedblue: invalid node")
+        end
+        give back eval_pattern_prevalidated(root, node)
+    end
+
+    to eval_pattern_unchecked(root, node)
+        // Exported low-level entry point: still validate the whole pattern
+        // upfront (including branches that short-circuit during evaluation)
+        // and validate the node before evaluating.
+        if pattern_valid(root) is no then
+            reject("TreeSitterRedblue: invalid pattern")
+        end
+        if node_valid(node) is no then
+            reject("TreeSitterRedblue: invalid node")
+        end
+        give back eval_pattern_prevalidated(root, node)
+    end
+
+    to eval_pattern_core(root, node)
+        if pattern_valid(root) is no then
+            reject("TreeSitterRedblue: invalid pattern")
+        end
+        if node_valid(node) is no then
+            reject("TreeSitterRedblue: invalid node")
+        end
+        give back eval_pattern_validated(root, node)
+    end
+
+    to eval_pattern(root, node)
+        if pattern_valid(root) is no then
+            reject("TreeSitterRedblue: invalid pattern")
+        end
+        if node_valid(node) is no then
+            reject("TreeSitterRedblue: invalid node")
+        end
+        give back eval_pattern_prevalidated(root, node)
+    end
+
+    to matches(pattern, node)
+        if pattern_valid(pattern) is no then
+            reject("TreeSitterRedblue: invalid pattern")
+        end
+        if node_valid(node) is no then
+            reject("TreeSitterRedblue: invalid node")
+        end
+        give back eval_pattern_prevalidated(pattern, node)
+    end
+
+    to utf8_continuation(byte_value)
+        if whole_nonnegative(byte_value) is no then
+            give back no
+        end
+        if byte_value < 128 then
+            give back no
+        end
+        if byte_value > 191 then
+            give back no
+        end
+        give back yes
+    end
+
+    to utf8_valid_bytes(byte_list)
+        if is_list(byte_list) is no then
+            give back no
+        end
+        set tsr_uv_len to length(byte_list)
+        set tsr_uv_i to 0
+        while tsr_uv_i < tsr_uv_len
+            set tsr_uv_b to byte_list[tsr_uv_i]
+            if whole_nonnegative(tsr_uv_b) is no then
+                give back no
+            end
+            if tsr_uv_b > 255 then
+                give back no
+            end
+            if tsr_uv_b < 128 then
+                set tsr_uv_i to tsr_uv_i + 1
+            else if (tsr_uv_b >= 194) and (tsr_uv_b <= 223) then
+                if tsr_uv_i + 1 >= tsr_uv_len then
+                    give back no
+                end
+                if utf8_continuation(byte_list[tsr_uv_i + 1]) is no then
+                    give back no
+                end
+                set tsr_uv_i to tsr_uv_i + 2
+            else if (tsr_uv_b >= 224) and (tsr_uv_b <= 239) then
+                if tsr_uv_i + 2 >= tsr_uv_len then
+                    give back no
+                end
+                set tsr_uv_b1 to byte_list[tsr_uv_i + 1]
+                set tsr_uv_b2 to byte_list[tsr_uv_i + 2]
+                if utf8_continuation(tsr_uv_b2) is no then
+                    give back no
+                end
+                if tsr_uv_b is 224 then
+                    if (tsr_uv_b1 < 160) or (tsr_uv_b1 > 191) then
+                        give back no
+                    end
+                else if tsr_uv_b is 237 then
+                    if (tsr_uv_b1 < 128) or (tsr_uv_b1 > 159) then
+                        give back no
+                    end
+                else
+                    if utf8_continuation(tsr_uv_b1) is no then
+                        give back no
+                    end
+                end
+                set tsr_uv_i to tsr_uv_i + 3
+            else if (tsr_uv_b >= 240) and (tsr_uv_b <= 244) then
+                if tsr_uv_i + 3 >= tsr_uv_len then
+                    give back no
+                end
+                set tsr_uv_b1 to byte_list[tsr_uv_i + 1]
+                set tsr_uv_b2 to byte_list[tsr_uv_i + 2]
+                set tsr_uv_b3 to byte_list[tsr_uv_i + 3]
+                if utf8_continuation(tsr_uv_b2) is no then
+                    give back no
+                end
+                if utf8_continuation(tsr_uv_b3) is no then
+                    give back no
+                end
+                if tsr_uv_b is 240 then
+                    if (tsr_uv_b1 < 144) or (tsr_uv_b1 > 191) then
+                        give back no
+                    end
+                else if tsr_uv_b is 244 then
+                    if (tsr_uv_b1 < 128) or (tsr_uv_b1 > 143) then
+                        give back no
+                    end
+                else
+                    if utf8_continuation(tsr_uv_b1) is no then
+                        give back no
+                    end
+                end
+                set tsr_uv_i to tsr_uv_i + 4
+            else
+                give back no
+            end
+        end
+        give back yes
+    end
+
+    to validate_source(source)
+        if source is nothing then
+            give back {ok: yes, bounded: no, bytes: nothing, length: 0}
+        end
+        if (source is yes) or (source is no) then
+            give back {ok: no, bounded: no, bytes: nothing, length: 0}
+        end
+        if is_number(source) then
+            if whole_nonnegative(source) is no then
+                give back {ok: no, bounded: yes, bytes: nothing, length: 0}
+            end
+            give back {ok: yes, bounded: yes, bytes: nothing, length: source}
+        end
+        if is_text(source) then
+            try
+                if length(source) > MAX_BYTE_OFFSET then
+                    give back {ok: no, bounded: yes, bytes: nothing, length: 0}
+                end
+                set tsr_vs_bytes to bytes.from_text(source)
+                if is_list(tsr_vs_bytes) is no then
+                    // Fail closed when byte conversion is unavailable: byte-boundary
+                    // validation cannot be guaranteed from character length alone.
+                    give back {ok: no, bounded: yes, bytes: nothing, length: 0}
+                end
+                if length(tsr_vs_bytes) > MAX_BYTE_OFFSET then
+                    give back {ok: no, bounded: yes, bytes: nothing, length: 0}
+                end
+                if utf8_valid_bytes(tsr_vs_bytes) is no then
+                    give back {ok: no, bounded: yes, bytes: nothing, length: 0}
+                end
+                give back {ok: yes, bounded: yes, bytes: tsr_vs_bytes, length: length(tsr_vs_bytes)}
+            catch error
+                // Fail closed when text cannot be converted to validated UTF-8 bytes.
+                give back {ok: no, bounded: yes, bytes: nothing, length: 0}
+            end
+        end
+        if is_list(source) then
+            if length(source) > MAX_BYTE_OFFSET then
+                give back {ok: no, bounded: yes, bytes: nothing, length: 0}
+            end
+            for each tsr_vs_b in source
+                if whole_nonnegative(tsr_vs_b) is no then
+                    give back {ok: no, bounded: yes, bytes: nothing, length: 0}
+                end
+                if tsr_vs_b > 255 then
+                    give back {ok: no, bounded: yes, bytes: nothing, length: 0}
+                end
+            end
+            if utf8_valid_bytes(source) is no then
+                give back {ok: no, bounded: yes, bytes: nothing, length: 0}
+            end
+            give back {ok: yes, bounded: yes, bytes: source, length: length(source)}
+        end
+        give back {ok: no, bounded: no, bytes: nothing, length: 0}
+    end
+
+    to byte_boundary_at_offset(offset, byte_list)
+        // Internal boundary check for an already-validated byte list (or
+        // nothing when no byte-level source is available).
+        if byte_list is nothing then
+            if whole_nonnegative(offset) is no then
+                give back no
+            end
+            give back yes
+        end
+        if is_list(byte_list) is no then
+            give back no
+        end
+        if whole_nonnegative(offset) is no then
+            give back no
+        end
+        set tsr_bb_size to length(byte_list)
+        if offset > tsr_bb_size then
+            give back no
+        end
+        if offset is 0 then
+            give back yes
+        end
+        if offset is tsr_bb_size then
+            give back yes
+        end
+        set tsr_bb_b to byte_list[offset]
+        if whole_nonnegative(tsr_bb_b) is no then
+            give back no
+        end
+        if tsr_bb_b > 255 then
+            give back no
+        end
+        if tsr_bb_b < 128 then
+            give back yes
+        end
+        if tsr_bb_b >= 192 then
+            give back yes
+        end
+        // 0x80..0xBF is a UTF-8 continuation byte, so this offset splits a
+        // multi-byte scalar value rather than naming a character boundary.
+        give back no
+    end
+
+    to byte_boundary_ok(offset, byte_list)
+        // Exported helper validates the whole byte source, not just the byte
+        // at the requested offset, so malformed lists fail even at offset 0.
+        if byte_list is nothing then
+            if whole_nonnegative(offset) is no then
+                give back no
+            end
+            give back yes
+        end
+        if is_list(byte_list) is no then
+            give back no
+        end
+        set tsr_bb_info to validate_source(byte_list)
+        if tsr_bb_info.ok is no then
+            give back no
+        end
+        give back byte_boundary_at_offset(offset, tsr_bb_info.bytes)
+    end
+
+    to tree_valid(syntax_tree)
+        if is_record(syntax_tree) is no then
+            give back no
+        end
+        set tsr_tv_nodes to syntax_tree.nodes
+        if is_list(tsr_tv_nodes) is no then
+            give back no
+        end
+        if length(tsr_tv_nodes) > MAX_TREE_NODES then
+            give back no
+        end
+        set tsr_tv_source to nothing
+        set tsr_tv_source_candidate to syntax_tree.source
+        if tsr_tv_source_candidate is nothing then
+            set tsr_tv_source_candidate to nothing
+        else
+            if validate_source(tsr_tv_source_candidate).ok is no then
+                give back no
+            end
+            set tsr_tv_source to tsr_tv_source_candidate
+        end
+        set tsr_tv_source_candidate to syntax_tree.source_bytes
+        if tsr_tv_source_candidate is nothing then
+            set tsr_tv_source_candidate to nothing
+        else
+            if is_list(tsr_tv_source_candidate) is no then
+                give back no
+            end
+            if validate_source(tsr_tv_source_candidate).ok is no then
+                give back no
+            end
+            if tsr_tv_source is nothing then
+                set tsr_tv_source to tsr_tv_source_candidate
+            end
+        end
+        set tsr_tv_source_candidate to syntax_tree.source_text
+        if tsr_tv_source_candidate is nothing then
+            set tsr_tv_source_candidate to nothing
+        else
+            if is_text(tsr_tv_source_candidate) is no then
+                give back no
+            end
+            if validate_source(tsr_tv_source_candidate).ok is no then
+                give back no
+            end
+            if tsr_tv_source is nothing then
+                set tsr_tv_source to tsr_tv_source_candidate
+            end
+        end
+        set tsr_tv_source_candidate to syntax_tree.source_length
+        if tsr_tv_source_candidate is nothing then
+            set tsr_tv_source_candidate to nothing
+        else
+            if whole_nonnegative(tsr_tv_source_candidate) is no then
+                give back no
+            end
+            if validate_source(tsr_tv_source_candidate).ok is no then
+                give back no
+            end
+            if tsr_tv_source is nothing then
+                set tsr_tv_source to tsr_tv_source_candidate
+            end
+        end
+        set tsr_tv_source_candidate to syntax_tree.document
+        if tsr_tv_source_candidate is nothing then
+            set tsr_tv_source_candidate to nothing
+        else
+            if validate_source(tsr_tv_source_candidate).ok is no then
+                give back no
+            end
+            if tsr_tv_source is nothing then
+                set tsr_tv_source to tsr_tv_source_candidate
+            end
+        end
+        set tsr_tv_source_info to validate_source(tsr_tv_source)
+        if tsr_tv_source_info.ok is no then
+            give back no
+        end
+        set tsr_tv_ids to []
+        set tsr_tv_span_keys to []
+        set tsr_tv_open_ends to []
+        set tsr_tv_has_prev to no
+        set tsr_tv_prev_start to 0
+        set tsr_tv_prev_end to 0
+        for each tsr_tv_n in tsr_tv_nodes
+            if node_valid(tsr_tv_n) is no then
+                give back no
+            end
+            append("tsr_tv_ids", tsr_tv_n.id)
+            set tsr_tv_s to tsr_tv_n.start_byte
+            set tsr_tv_e to tsr_tv_n.end_byte
+            append("tsr_tv_span_keys", to_text(tsr_tv_s) + ":" + to_text(tsr_tv_e))
+            if tsr_tv_has_prev is yes then
+                if tsr_tv_s < tsr_tv_prev_start then
+                    give back no
+                end
+                if (tsr_tv_s is tsr_tv_prev_start) and (tsr_tv_e is tsr_tv_prev_end) then
+                    give back no
+                end
+            end
+            if tsr_tv_source_info.bounded is yes then
+                if tsr_tv_e > tsr_tv_source_info.length then
+                    give back no
+                end
+                if byte_boundary_at_offset(tsr_tv_s, tsr_tv_source_info.bytes) is no then
+                    give back no
+                end
+                if byte_boundary_at_offset(tsr_tv_e, tsr_tv_source_info.bytes) is no then
+                    give back no
+                end
+            end
+            while length(tsr_tv_open_ends) > 0
+                set tsr_tv_top_index to length(tsr_tv_open_ends) - 1
+                set tsr_tv_top_end to tsr_tv_open_ends[tsr_tv_top_index]
+                if tsr_tv_s >= tsr_tv_top_end then
+                    set tsr_tv_open_ends to take(tsr_tv_open_ends, tsr_tv_top_index)
+                else
+                    break
+                end
+            end
+            if length(tsr_tv_open_ends) > 0 then
+                set tsr_tv_parent_end to tsr_tv_open_ends[length(tsr_tv_open_ends) - 1]
+                if tsr_tv_e > tsr_tv_parent_end then
+                    give back no
+                end
+            end
+            append("tsr_tv_open_ends", tsr_tv_e)
+            set tsr_tv_has_prev to yes
+            set tsr_tv_prev_start to tsr_tv_s
+            set tsr_tv_prev_end to tsr_tv_e
+        end
+        // Check id uniqueness in O(n log n) by sorting instead of repeated
+        // O(n^2) membership scans; all ids are numbers by node_valid above.
+        set tsr_tv_sorted_ids to sort(tsr_tv_ids)
+        set tsr_tv_index to 1
+        while tsr_tv_index < length(tsr_tv_sorted_ids)
+            if tsr_tv_sorted_ids[tsr_tv_index] is tsr_tv_sorted_ids[tsr_tv_index - 1] then
+                give back no
+            end
+            set tsr_tv_index to tsr_tv_index + 1
+        end
+        // Span keys are unique too: exact duplicate spans (even non-adjacent,
+        // e.g. separated by a zero-width node) are rejected in O(n log n).
+        set tsr_tv_sorted_spans to sort(tsr_tv_span_keys)
+        set tsr_tv_span_index to 1
+        while tsr_tv_span_index < length(tsr_tv_sorted_spans)
+            if tsr_tv_sorted_spans[tsr_tv_span_index] is tsr_tv_sorted_spans[tsr_tv_span_index - 1] then
+                give back no
+            end
+            set tsr_tv_span_index to tsr_tv_span_index + 1
+        end
+        give back yes
+    end
+
+    to query(pattern, syntax_tree)
+        if pattern_valid(pattern) is no then
+            reject("TreeSitterRedblue: invalid pattern")
+        end
+        if tree_valid(syntax_tree) is no then
+            reject("TreeSitterRedblue: invalid syntax tree")
+        end
+        set tsr_q_matched to []
+        for each tsr_q_n in syntax_tree.nodes
+            // tree_valid already validated every node and pattern_valid ran
+            // once above, so the internal loop body avoids re-validating the
+            // entire pattern for every node (quadratic cost on large trees).
+            if eval_pattern_loop_body(pattern, tsr_q_n) is yes then
+                // Return a fresh copy so callers cannot mutate validated tree state.
+                append("tsr_q_matched", copy_node(tsr_q_n))
+            end
+        end
+        give back tsr_q_matched
+    end
+
+    to captures(pattern, syntax_tree)
+        set tsr_c_matched to query(pattern, syntax_tree)
+        set tsr_c_ids to []
+        for each tsr_c_n in tsr_c_matched
+            append("tsr_c_ids", tsr_c_n.id)
+        end
+        give back tsr_c_ids
+    end
+
+    to all_spans_valid(pattern, syntax_tree)
+        if tree_valid(syntax_tree) is no then
+            give back no
+        end
+        if pattern_valid(pattern) is no then
+            give back no
+        end
+        set tsr_asv_matched to query(pattern, syntax_tree)
+        for each tsr_asv_n in tsr_asv_matched
+            if span_valid(tsr_asv_n) is no then
+                give back no
+            end
+        end
+        give back yes
+    end
+
+    export all
+end

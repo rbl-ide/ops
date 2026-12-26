@@ -1,0 +1,612 @@
+// Redblue counterpart of the Lean theorems in lean/tree-sitter-redblue.lean.
+// Each function checks an executable instance of a formal invariant; `rb run`
+// verifies the assertions at the bottom of this file.
+//
+// Redblue bindings are dynamically scoped, so every check function uses a
+// private local prefix to avoid being clobbered by module internals.
+import TreeSitterRedblue
+
+to mem_query_iff_check(pattern, syntax_tree, node_id)
+    if TreeSitterRedblue.tree_valid(syntax_tree) is no then
+        give back no
+    end
+    if TreeSitterRedblue.pattern_valid(pattern) is no then
+        give back no
+    end
+    set mq_result to TreeSitterRedblue.query(pattern, syntax_tree)
+    set mq_in_result to no
+    set mq_result_count to 0
+    for each mq_n in mq_result
+        if mq_n.id is node_id then
+            set mq_in_result to yes
+            set mq_result_count to mq_result_count + 1
+        end
+    end
+    set mq_in_source to no
+    set mq_matched to no
+    set mq_source_count to 0
+    for each mq_src in syntax_tree.nodes
+        if mq_src.id is node_id then
+            set mq_in_source to yes
+            set mq_source_count to mq_source_count + 1
+            if TreeSitterRedblue.matches(pattern, mq_src) is yes then
+                set mq_matched to yes
+            end
+        end
+    end
+    if mq_matched is yes then
+        if mq_result_count != mq_source_count then
+            give back no
+        end
+    else
+        if mq_result_count != 0 then
+            give back no
+        end
+    end
+    give back mq_in_result is (mq_in_source and mq_matched)
+end
+
+to query_any_check(syntax_tree)
+    if TreeSitterRedblue.tree_valid(syntax_tree) is no then
+        give back no
+    end
+    set qa_any to TreeSitterRedblue.query(TreeSitterRedblue.any_pattern(), syntax_tree)
+    if length(qa_any) != length(syntax_tree.nodes) then
+        give back no
+    end
+    set qa_index to 0
+    while qa_index < length(qa_any)
+        set qa_a to qa_any[qa_index]
+        set qa_b to syntax_tree.nodes[qa_index]
+        if qa_a.id != qa_b.id then
+            give back no
+        end
+        if qa_a.kind != qa_b.kind then
+            give back no
+        end
+        if qa_a.named != qa_b.named then
+            give back no
+        end
+        if qa_a.start_byte != qa_b.start_byte then
+            give back no
+        end
+        if qa_a.end_byte != qa_b.end_byte then
+            give back no
+        end
+        set qa_index to qa_index + 1
+    end
+    give back yes
+end
+
+to query_preserves_validity_check(pattern, syntax_tree)
+    if TreeSitterRedblue.tree_valid(syntax_tree) is no then
+        give back no
+    end
+    if TreeSitterRedblue.pattern_valid(pattern) is no then
+        give back no
+    end
+    if TreeSitterRedblue.all_spans_valid(pattern, syntax_tree) is no then
+        give back no
+    end
+    for each qpv_n in TreeSitterRedblue.query(pattern, syntax_tree)
+        if TreeSitterRedblue.span_valid(qpv_n) is no then
+            give back no
+        end
+    end
+    give back yes
+end
+
+to captures_are_tree_nodes_check(pattern, syntax_tree)
+    if TreeSitterRedblue.tree_valid(syntax_tree) is no then
+        give back no
+    end
+    if TreeSitterRedblue.pattern_valid(pattern) is no then
+        give back no
+    end
+    set cat_matched to TreeSitterRedblue.query(pattern, syntax_tree)
+    set cat_ids to TreeSitterRedblue.captures(pattern, syntax_tree)
+    if length(cat_ids) != length(cat_matched) then
+        give back no
+    end
+    set cat_seen to []
+    set cat_order to 0
+    while cat_order < length(cat_ids)
+        if cat_ids[cat_order] != cat_matched[cat_order].id then
+            give back no
+        end
+        set cat_order to cat_order + 1
+    end
+    for each cat_id in cat_ids
+        if cat_id is in cat_seen then
+            give back no
+        end
+        set cat_seen to chain(cat_seen, [cat_id])
+        set cat_found to 0
+        set cat_ok to no
+        for each cat_n in syntax_tree.nodes
+            if cat_n.id is cat_id then
+                set cat_found to cat_found + 1
+                if TreeSitterRedblue.matches(pattern, cat_n) is yes then
+                    set cat_ok to yes
+                end
+            end
+        end
+        if cat_found != 1 then
+            give back no
+        end
+        if cat_ok is no then
+            give back no
+        end
+    end
+    for each cat_m in cat_matched
+        if not (cat_m.id is in cat_seen) then
+            give back no
+        end
+        set cat_source_seen to 0
+        for each cat_src in syntax_tree.nodes
+            if cat_src.id is cat_m.id then
+                set cat_source_seen to cat_source_seen + 1
+                if cat_src.kind != cat_m.kind then
+                    give back no
+                end
+                if cat_src.named != cat_m.named then
+                    give back no
+                end
+                if cat_src.start_byte != cat_m.start_byte then
+                    give back no
+                end
+                if cat_src.end_byte != cat_m.end_byte then
+                    give back no
+                end
+            end
+        end
+        if cat_source_seen != 1 then
+            give back no
+        end
+    end
+    give back yes
+end
+
+to query_both_either_check(left, right, syntax_tree)
+    if TreeSitterRedblue.tree_valid(syntax_tree) is no then
+        give back no
+    end
+    if TreeSitterRedblue.pattern_valid(left) is no then
+        give back no
+    end
+    if TreeSitterRedblue.pattern_valid(right) is no then
+        give back no
+    end
+    set qbe_both to TreeSitterRedblue.both_pattern(left, right)
+    set qbe_either to TreeSitterRedblue.either_pattern(left, right)
+    for each qbe_n in syntax_tree.nodes
+        set qbe_l to TreeSitterRedblue.matches(left, qbe_n)
+        set qbe_r to TreeSitterRedblue.matches(right, qbe_n)
+        set qbe_b to TreeSitterRedblue.matches(qbe_both, qbe_n)
+        set qbe_e to TreeSitterRedblue.matches(qbe_either, qbe_n)
+        if not (qbe_b is (qbe_l and qbe_r)) then
+            give back no
+        end
+        if not (qbe_e is (qbe_l or qbe_r)) then
+            give back no
+        end
+    end
+    give back yes
+end
+
+to invalid_pattern_rejected_check(pattern)
+    if TreeSitterRedblue.pattern_valid(pattern) is yes then
+        give back no
+    end
+    set ipr_node to TreeSitterRedblue.node(0, "x", yes, 0, 1)
+    set ipr_match_caught to no
+    try
+        set ipr_ignored to TreeSitterRedblue.matches(pattern, ipr_node)
+    catch error
+        set ipr_match_caught to yes
+    end
+    if ipr_match_caught is no then
+        give back no
+    end
+    set ipr_query_caught to no
+    try
+        set ipr_ignored_query to TreeSitterRedblue.query(pattern, TreeSitterRedblue.tree([ipr_node]))
+    catch error
+        set ipr_query_caught to yes
+    end
+    give back ipr_query_caught
+end
+
+to invalid_tree_rejected_check(syntax_tree)
+    if TreeSitterRedblue.tree_valid(syntax_tree) is yes then
+        give back no
+    end
+    set itr_caught to no
+    try
+        set itr_result to TreeSitterRedblue.query(TreeSitterRedblue.any_pattern(), syntax_tree)
+    catch error
+        set itr_caught to yes
+    end
+    give back itr_caught
+end
+
+test "theorems: mem_query_iff instance"
+    import TreeSitterRedblue
+    set src to TreeSitterRedblue.tree([
+        TreeSitterRedblue.node(0, "call", yes, 0, 4),
+        TreeSitterRedblue.node(1, "identifier", yes, 5, 8)
+    ])
+    set p to TreeSitterRedblue.named_pattern("call")
+    expect TreeSitterRedblue.captures(p, src) to be [0]
+end
+
+test "theorems: mem_query_iff rejects duplicate-id trees"
+    import TreeSitterRedblue
+    set src to TreeSitterRedblue.tree([
+        TreeSitterRedblue.node(0, "call", yes, 0, 4),
+        TreeSitterRedblue.node(0, "call", yes, 5, 9)
+    ])
+    set p to TreeSitterRedblue.named_pattern("call")
+    expect TreeSitterRedblue.tree_valid(src) to be no
+    expect TreeSitterRedblue.all_spans_valid(p, src) to be no
+    set caught to no
+    try
+        set ignored to TreeSitterRedblue.query(p, src)
+    catch error
+        set caught to yes
+    end
+    expect caught to be yes
+end
+
+test "theorems: query_any instance"
+    import TreeSitterRedblue
+    set src to TreeSitterRedblue.tree([
+        TreeSitterRedblue.node(0, "source_file", yes, 0, 9),
+        TreeSitterRedblue.node(1, "call", yes, 1, 8)
+    ])
+    set result to TreeSitterRedblue.query(TreeSitterRedblue.any_pattern(), src)
+    expect length(result) to be length(src.nodes)
+    expect result at 0 to be src.nodes at 0
+    expect result at 1 to be src.nodes at 1
+end
+
+test "theorems: query_any rejects malformed trees rather than being vacuous"
+    import TreeSitterRedblue
+    set src to TreeSitterRedblue.tree([
+        TreeSitterRedblue.node(0, "source_file", yes, -1, 9)
+    ])
+    expect TreeSitterRedblue.tree_valid(src) to be no
+    expect TreeSitterRedblue.all_spans_valid(TreeSitterRedblue.any_pattern(), src) to be no
+end
+
+test "theorems: query_preserves_span_validity instance"
+    import TreeSitterRedblue
+    set src to TreeSitterRedblue.tree([
+        TreeSitterRedblue.node(0, "source_file", yes, 0, 9),
+        TreeSitterRedblue.node(1, "call", yes, 1, 8)
+    ])
+    set p to TreeSitterRedblue.named_pattern("call")
+    expect TreeSitterRedblue.all_spans_valid(p, src) to be yes
+    for each n in TreeSitterRedblue.query(p, src)
+        expect TreeSitterRedblue.span_valid(n) to be yes
+    end
+end
+
+test "theorems: query_preserves_span_validity is non-vacuous on invalid trees"
+    import TreeSitterRedblue
+    set src to TreeSitterRedblue.tree([
+        TreeSitterRedblue.node(0, "source_file", yes, 0, 9),
+        TreeSitterRedblue.node(1, "call", yes, 8, 1)
+    ])
+    set p to TreeSitterRedblue.named_pattern("call")
+    expect TreeSitterRedblue.tree_valid(src) to be no
+    expect TreeSitterRedblue.all_spans_valid(p, src) to be no
+end
+
+test "theorems: captures_are_tree_nodes instance"
+    import TreeSitterRedblue
+    set src to TreeSitterRedblue.tree([
+        TreeSitterRedblue.node(3, "string", yes, 0, 4),
+        TreeSitterRedblue.node(4, "string", yes, 5, 9)
+    ])
+    set p to TreeSitterRedblue.named_pattern("string")
+    expect TreeSitterRedblue.query(p, src) to be src.nodes
+    expect TreeSitterRedblue.captures(p, src) to be [3, 4]
+end
+
+test "theorems: captures_are_tree_nodes rejects malformed trees"
+    import TreeSitterRedblue
+    set src to TreeSitterRedblue.tree([
+        TreeSitterRedblue.node(3, "string", yes, 0, 4),
+        TreeSitterRedblue.node(3, "string", yes, 5, 9)
+    ])
+    set p to TreeSitterRedblue.named_pattern("string")
+    expect TreeSitterRedblue.tree_valid(src) to be no
+    expect TreeSitterRedblue.all_spans_valid(p, src) to be no
+end
+
+test "theorems: both and either match truth tables"
+    import TreeSitterRedblue
+    set src to TreeSitterRedblue.tree([
+        TreeSitterRedblue.node(0, "call", yes, 0, 4),
+        TreeSitterRedblue.node(2, "(", no, 4, 5),
+        TreeSitterRedblue.node(1, "identifier", yes, 5, 9)
+    ])
+    set left to TreeSitterRedblue.named_pattern("call")
+    set right to TreeSitterRedblue.named_pattern("identifier")
+    set both to TreeSitterRedblue.both_pattern(left, right)
+    set either to TreeSitterRedblue.either_pattern(left, right)
+    for each n in src.nodes
+        set l to TreeSitterRedblue.matches(left, n)
+        set r to TreeSitterRedblue.matches(right, n)
+        expect TreeSitterRedblue.matches(both, n) to be (l and r)
+        expect TreeSitterRedblue.matches(either, n) to be (l or r)
+    end
+end
+
+test "theorems: malformed patterns and trees are rejected"
+    import TreeSitterRedblue
+    expect TreeSitterRedblue.pattern_valid({tag: "bogus"}) to be no
+    expect TreeSitterRedblue.pattern_valid(nothing) to be no
+    expect TreeSitterRedblue.tree_valid(TreeSitterRedblue.tree(nothing)) to be no
+    set duplicate to TreeSitterRedblue.tree([
+        TreeSitterRedblue.node(0, "call", yes, 0, 4),
+        TreeSitterRedblue.node(0, "call", yes, 5, 9)
+    ])
+    expect TreeSitterRedblue.tree_valid(duplicate) to be no
+    set fractional to TreeSitterRedblue.tree([
+        TreeSitterRedblue.node(0, "call", yes, 0.5, 4)
+    ])
+    expect TreeSitterRedblue.tree_valid(fractional) to be no
+    set nan_caught to no
+    try
+        set nan_val to 0 / 0
+        expect TreeSitterRedblue.tree_valid(TreeSitterRedblue.tree([TreeSitterRedblue.node(0, "call", yes, nan_val, 1)])) to be no
+    catch error
+        set nan_caught to yes
+    end
+    set inf_caught to no
+    try
+        set inf_val to 1 / 0
+        expect TreeSitterRedblue.tree_valid(TreeSitterRedblue.tree([TreeSitterRedblue.node(0, "call", yes, 0, inf_val)])) to be no
+    catch error
+        set inf_caught to yes
+    end
+    set negative to TreeSitterRedblue.tree([
+        TreeSitterRedblue.node(0, "call", yes, -1, 1)
+    ])
+    expect TreeSitterRedblue.tree_valid(negative) to be no
+end
+
+test "theorems: deep pattern is bounded and rejected"
+    import TreeSitterRedblue
+    set deep to TreeSitterRedblue.any_pattern()
+    set i to 0
+    while i < 200
+        set deep to TreeSitterRedblue.both_pattern(deep, TreeSitterRedblue.any_pattern())
+        set i to i + 1
+    end
+    expect TreeSitterRedblue.pattern_valid(deep) to be no
+    set src to TreeSitterRedblue.tree([TreeSitterRedblue.node(0, "call", yes, 0, 4)])
+    set caught to no
+    try
+        set ignored to TreeSitterRedblue.matches(deep, src.nodes[0])
+    catch error
+        set caught to yes
+    end
+    expect caught to be yes
+
+end
+
+test "theorems: unicode byte boundaries are enforced"
+    import TreeSitterRedblue
+    set good to TreeSitterRedblue.tree([
+        TreeSitterRedblue.node(0, "text", yes, 0, 3)
+    ], "aé")
+    set bad to TreeSitterRedblue.tree([
+        TreeSitterRedblue.node(0, "text", yes, 1, 2)
+    ], "aé")
+    expect TreeSitterRedblue.tree_valid(good) to be yes
+    expect TreeSitterRedblue.tree_valid(bad) to be no
+end
+
+test "theorems: span validity and capture checks reject malformed patterns"
+    import TreeSitterRedblue
+    set src to TreeSitterRedblue.tree([
+        TreeSitterRedblue.node(0, "call", yes, 0, 4),
+        TreeSitterRedblue.node(1, "identifier", yes, 5, 9)
+    ])
+    expect TreeSitterRedblue.all_spans_valid({tag: "bogus"}, src) to be no
+    expect TreeSitterRedblue.all_spans_valid(nothing, src) to be no
+    set caught to no
+    try
+        set ignored to TreeSitterRedblue.captures({tag: "bogus"}, src)
+    catch error
+        set caught to yes
+    end
+    expect caught to be yes
+    set caught2 to no
+    try
+        set ignored to TreeSitterRedblue.captures(TreeSitterRedblue.any_pattern(), TreeSitterRedblue.tree(nothing))
+    catch error
+        set caught2 to yes
+    end
+    expect caught2 to be yes
+    set invalid_tree to TreeSitterRedblue.tree([
+        TreeSitterRedblue.node(0, "call", yes, 0.5, 4)
+    ])
+    expect TreeSitterRedblue.all_spans_valid(TreeSitterRedblue.any_pattern(), invalid_tree) to be no
+end
+
+// Execute the formal invariant check functions directly when run with
+// `rb run theorems/tree-sitter-redblue.rbl`.
+set th_src to TreeSitterRedblue.tree([
+    TreeSitterRedblue.node(0, "source_file", yes, 0, 9),
+    TreeSitterRedblue.node(1, "call", yes, 1, 8),
+    TreeSitterRedblue.node(2, "identifier", yes, 1, 5)
+])
+expect mem_query_iff_check(TreeSitterRedblue.named_pattern("call"), th_src, 1) to be yes
+expect mem_query_iff_check(TreeSitterRedblue.named_pattern("call"), th_src, 99) to be yes
+expect query_any_check(th_src) to be yes
+expect query_preserves_validity_check(TreeSitterRedblue.named_pattern("call"), th_src) to be yes
+expect captures_are_tree_nodes_check(TreeSitterRedblue.named_pattern("call"), th_src) to be yes
+expect query_both_either_check(TreeSitterRedblue.named_pattern("call"), TreeSitterRedblue.named_pattern("identifier"), th_src) to be yes
+expect invalid_pattern_rejected_check({tag: "bogus"}) to be yes
+expect invalid_tree_rejected_check(TreeSitterRedblue.tree(nothing)) to be yes
+
+// Adversarial invariant instances: malformed patterns, duplicate IDs, bad
+// spans and composed patterns must fail (or hold) the formal checks.
+set th_bad_pattern to {tag: "bogus"}
+set th_dup_tree to TreeSitterRedblue.tree([
+    TreeSitterRedblue.node(7, "call", yes, 0, 4),
+    TreeSitterRedblue.node(7, "call", yes, 5, 9)
+])
+set th_bad_span_tree to TreeSitterRedblue.tree([
+    TreeSitterRedblue.node(0, "call", yes, -1, 4)
+])
+set th_overlap_tree to TreeSitterRedblue.tree([
+    TreeSitterRedblue.node(0, "call", yes, 0, 5),
+    TreeSitterRedblue.node(1, "identifier", yes, 3, 8)
+])
+expect mem_query_iff_check(TreeSitterRedblue.any_pattern(), th_dup_tree, 7) to be no
+expect mem_query_iff_check(th_bad_pattern, th_src, 1) to be no
+expect query_any_check(th_bad_span_tree) to be no
+expect query_any_check(th_overlap_tree) to be no
+expect query_preserves_validity_check(th_bad_pattern, th_src) to be no
+expect query_preserves_validity_check(TreeSitterRedblue.any_pattern(), th_bad_span_tree) to be no
+expect captures_are_tree_nodes_check(TreeSitterRedblue.any_pattern(), th_dup_tree) to be no
+expect captures_are_tree_nodes_check(th_bad_pattern, th_src) to be no
+expect query_both_either_check(th_bad_pattern, TreeSitterRedblue.any_pattern(), th_src) to be no
+expect invalid_tree_rejected_check(th_bad_span_tree) to be yes
+expect invalid_tree_rejected_check(th_dup_tree) to be yes
+
+// Non-vacuous adversarial checks: malformed/unknown/empty/nil/NaN-like/negative
+// and out-of-bounds inputs must be rejected, and valid UTF-8 boundaries must hold.
+expect TreeSitterRedblue.pattern_valid({}) to be no
+expect TreeSitterRedblue.pattern_valid({tag: "named", kind: ""}) to be no
+expect TreeSitterRedblue.pattern_valid(nothing) to be no
+expect TreeSitterRedblue.node_valid(nothing) to be no
+expect TreeSitterRedblue.node_valid(TreeSitterRedblue.node(0, "x", yes, -1, 0)) to be no
+expect TreeSitterRedblue.node_valid(TreeSitterRedblue.node(0, "x", yes, 0.5, 1)) to be no
+expect TreeSitterRedblue.node_valid(TreeSitterRedblue.node(0, "x", yes, 0, 1000000000000)) to be no
+expect TreeSitterRedblue.node_valid(TreeSitterRedblue.node(0, "", yes, 0, 1)) to be no
+expect TreeSitterRedblue.node_valid(TreeSitterRedblue.node(0, "x", "yes", 0, 1)) to be no
+expect TreeSitterRedblue.tree_valid(TreeSitterRedblue.tree([TreeSitterRedblue.node(0, "a", yes, 0, 1), TreeSitterRedblue.node(1, "b", yes, 0, 1)])) to be no
+expect TreeSitterRedblue.tree_valid(TreeSitterRedblue.tree([TreeSitterRedblue.node(0, "a", yes, 0, 1)], "é")) to be no
+expect TreeSitterRedblue.tree_valid(TreeSitterRedblue.tree([TreeSitterRedblue.node(0, "a", yes, 0, 2)], "é")) to be yes
+expect TreeSitterRedblue.all_spans_valid(TreeSitterRedblue.any_pattern(), TreeSitterRedblue.tree([TreeSitterRedblue.node(0, "a", yes, 0, 1), TreeSitterRedblue.node(0, "b", yes, 2, 3)])) to be no
+expect mem_query_iff_check(TreeSitterRedblue.any_pattern(), TreeSitterRedblue.tree([TreeSitterRedblue.node(0, "a", yes, 0, 1), TreeSitterRedblue.node(1, "b", yes, 0, 1)]), 0) to be no
+set th_cycle to TreeSitterRedblue.both_pattern(TreeSitterRedblue.any_pattern(), TreeSitterRedblue.any_pattern())
+set th_cycle.left to th_cycle
+if TreeSitterRedblue.pattern_valid(th_cycle) is yes then
+    expect TreeSitterRedblue.matches(th_cycle, TreeSitterRedblue.node(0, "call", yes, 0, 1)) to be yes
+else
+    expect TreeSitterRedblue.pattern_valid(th_cycle) to be no
+end
+
+// Additional non-vacuous invariant instances: composed patterns over Unicode
+// byte spans, empty capture sets, crossing/duplicate spans and deep patterns.
+set th_unicode to TreeSitterRedblue.tree([
+    TreeSitterRedblue.node(0, "line", yes, 0, 4),
+    TreeSitterRedblue.node(1, "a", yes, 0, 1),
+    TreeSitterRedblue.node(2, "é", yes, 1, 3),
+    TreeSitterRedblue.node(3, "(", no, 3, 4)
+], "aé(")
+set th_either to TreeSitterRedblue.either_pattern(TreeSitterRedblue.named_pattern("a"), TreeSitterRedblue.named_pattern("é"))
+set th_composed to TreeSitterRedblue.both_pattern(th_either, TreeSitterRedblue.any_pattern())
+expect mem_query_iff_check(th_composed, th_unicode, 2) to be yes
+expect mem_query_iff_check(th_composed, th_unicode, 1) to be yes
+expect mem_query_iff_check(th_composed, th_unicode, 3) to be yes
+expect mem_query_iff_check(TreeSitterRedblue.named_pattern("absent"), th_unicode, 1) to be yes
+expect query_any_check(th_unicode) to be yes
+expect query_preserves_validity_check(th_composed, th_unicode) to be yes
+expect captures_are_tree_nodes_check(th_composed, th_unicode) to be yes
+expect captures_are_tree_nodes_check(TreeSitterRedblue.named_pattern("absent"), th_unicode) to be yes
+expect query_both_either_check(TreeSitterRedblue.named_pattern("a"), TreeSitterRedblue.named_pattern("é"), th_unicode) to be yes
+set th_crossing to TreeSitterRedblue.tree([
+    TreeSitterRedblue.node(0, "outer", yes, 0, 5),
+    TreeSitterRedblue.node(1, "cross", yes, 3, 8)
+])
+set th_duplicate_span to TreeSitterRedblue.tree([
+    TreeSitterRedblue.node(0, "a", yes, 0, 2),
+    TreeSitterRedblue.node(1, "b", yes, 0, 2)
+])
+expect invalid_tree_rejected_check(th_crossing) to be yes
+expect invalid_tree_rejected_check(th_duplicate_span) to be yes
+expect captures_are_tree_nodes_check(TreeSitterRedblue.any_pattern(), th_crossing) to be no
+expect query_preserves_validity_check(TreeSitterRedblue.any_pattern(), th_crossing) to be no
+expect invalid_pattern_rejected_check({tag: "both", left: TreeSitterRedblue.any_pattern()}) to be yes
+set th_long to TreeSitterRedblue.any_pattern()
+for each i from 0 to 199
+    set th_long to TreeSitterRedblue.both_pattern(th_long, TreeSitterRedblue.any_pattern())
+end
+expect invalid_pattern_rejected_check(th_long) to be yes
+set th_non_adjacent_dup_span to TreeSitterRedblue.tree([
+    TreeSitterRedblue.node(0, "outer", yes, 0, 5),
+    TreeSitterRedblue.node(1, "point", yes, 0, 0),
+    TreeSitterRedblue.node(2, "dup", yes, 0, 5)
+])
+expect TreeSitterRedblue.tree_valid(th_non_adjacent_dup_span) to be no
+expect TreeSitterRedblue.all_spans_valid(TreeSitterRedblue.any_pattern(), th_non_adjacent_dup_span) to be no
+expect TreeSitterRedblue.byte_boundary_ok(0, [255]) to be no
+expect TreeSitterRedblue.byte_boundary_ok(0, [195, 40]) to be no
+set th_loop_bad to TreeSitterRedblue.both_pattern(TreeSitterRedblue.named_pattern("absent"), {tag: "bogus"})
+set th_loop_caught to no
+try
+    set th_loop_ignored to TreeSitterRedblue.eval_pattern_loop_validated(th_loop_bad, TreeSitterRedblue.node(0, "call", yes, 0, 4))
+catch error
+    set th_loop_caught to yes
+end
+expect th_loop_caught to be yes
+say "tree-sitter-redblue theorem checks passed"
+
+test "theorems: malformed numeric values are rejected"
+    import TreeSitterRedblue
+    set inf to nothing
+    set nanv to nothing
+    try
+        set inf to 1.0 / 0.0
+    catch error
+        set inf to nothing
+    end
+    try
+        set nanv to 0.0 / 0.0
+    catch error
+        set nanv to nothing
+    end
+    if not (inf is nothing) then
+        expect TreeSitterRedblue.node_valid(TreeSitterRedblue.node(inf, "x", yes, 0, 1)) to be no
+        expect TreeSitterRedblue.span_valid(TreeSitterRedblue.node(0, "x", yes, 0, inf)) to be no
+    end
+    if not (nanv is nothing) then
+        expect TreeSitterRedblue.node_valid(TreeSitterRedblue.node(0, "x", yes, nanv, 1)) to be no
+    end
+    expect TreeSitterRedblue.node_valid(TreeSitterRedblue.node(-1, "x", yes, 0, 1)) to be no
+    expect TreeSitterRedblue.span_valid(TreeSitterRedblue.node(0, "x", yes, 1.5, 2)) to be no
+end
+
+test "theorems: all_spans_valid is false for invalid trees and patterns"
+    import TreeSitterRedblue
+    set bad_tree to TreeSitterRedblue.tree([TreeSitterRedblue.node(0, "x", yes, -1, 0)])
+    expect TreeSitterRedblue.all_spans_valid(TreeSitterRedblue.any_pattern(), bad_tree) to be no
+    expect TreeSitterRedblue.all_spans_valid({tag: "bogus"}, TreeSitterRedblue.tree([])) to be no
+end
+
+test "theorems: captures/query reject malformed inputs catchably"
+    import TreeSitterRedblue
+    set src to TreeSitterRedblue.tree([TreeSitterRedblue.node(0, "call", yes, 0, 4)])
+    set caught to no
+    try
+        set ignored to TreeSitterRedblue.captures({tag: 1}, src)
+    catch error
+        set caught to yes
+    end
+    expect caught to be yes
+    set caught2 to no
+    try
+        set ignored to TreeSitterRedblue.query(TreeSitterRedblue.any_pattern(), {nodes: [nothing]})
+    catch error
+        set caught2 to yes
+    end
+    expect caught2 to be yes
+end

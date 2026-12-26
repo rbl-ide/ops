@@ -1,0 +1,12 @@
+# Build & Bytecode outputs
+*.rbc
+/target/
+
+# System
+.DS_Store
+Thumbs.db
+
+# Test logs & locks
+*.log
+*.tmp
+*.lock

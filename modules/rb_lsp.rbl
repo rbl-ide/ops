@@ -1,0 +1,1972 @@
+// rb-lsp — LSP 3.17 JSON-RPC daemon core (initialize, shutdown, didOpen, didChange)
+//
+// This file is the executable Redblue mirror of lean/rb-lsp.lean.  It includes
+// a strict RFC 8259 JSON parser/serializer, byte-correct LSP Content-Length
+// framing helpers, and the server state machine with lifecycle guards,
+// validated parameters, monotonic document versions, incremental edits, and
+// bounded resource limits for the required methods.
+
+to rb_jnull()
+  give {kind: "null", b: no, n: 0, s: "", xs: [], fs: []}
+end
+to rb_jbool(v2_b)
+  give {kind: "bool", b: v2_b, n: 0, s: "", xs: [], fs: []}
+end
+to rb_jnum(v3_n)
+  give {kind: "number", b: no, n: v3_n, s: "", xs: [], fs: []}
+end
+to rb_jstr(v4_s)
+  give {kind: "string", b: no, n: 0, s: v4_s, xs: [], fs: []}
+end
+to rb_jarr(v5_xs)
+  give {kind: "array", b: no, n: 0, s: "", xs: v5_xs, fs: []}
+end
+to rb_jobj(v6_fs)
+  give {kind: "object", b: no, n: 0, s: "", xs: [], fs: v6_fs}
+end
+to rb_is_ws(v7_ch)
+  give v7_ch is " " or v7_ch is "\n" or v7_ch is "\r" or v7_ch is "\t"
+end
+to rb_skip_ws(v8_s, v8_start)
+  let v8_i = v8_start
+  let v8_n = length of v8_s
+  while v8_i < v8_n
+    if not rb_is_ws(text.slice(v8_s, v8_i, 1)) then
+      break
+    end
+    set v8_i to v8_i + 1
+  end
+  give v8_i
+end
+to rb_char_at(v202_s, v202_i)
+  if v202_i < 0 then
+    give ""
+  end
+  if v202_i >= length of v202_s then
+    give ""
+  end
+  give text.slice(v202_s, v202_i, 1)
+end
+to rb_starts_with_at(v203_s, v203_i, v203_needle)
+  if v203_i < 0 then
+    give no
+  end
+  if v203_i + length of v203_needle > length of v203_s then
+    give no
+  end
+  give text.slice(v203_s, v203_i, length of v203_needle) is v203_needle
+end
+to rb_is_digit(v9_ch)
+  give v9_ch is "0" or v9_ch is "1" or v9_ch is "2" or v9_ch is "3" or v9_ch is "4" or v9_ch is "5" or v9_ch is "6" or v9_ch is "7" or v9_ch is "8" or v9_ch is "9"
+end
+to rb_is_num_char(v10_ch)
+  give rb_is_digit(v10_ch) or v10_ch is "-" or v10_ch is "+" or v10_ch is "." or v10_ch is "e" or v10_ch is "E"
+end
+to rb_ascii_lower_char(v11_ch)
+  if v11_ch is "A" then
+    give "a"
+  end
+  if v11_ch is "B" then
+    give "b"
+  end
+  if v11_ch is "C" then
+    give "c"
+  end
+  if v11_ch is "D" then
+    give "d"
+  end
+  if v11_ch is "E" then
+    give "e"
+  end
+  if v11_ch is "F" then
+    give "f"
+  end
+  if v11_ch is "G" then
+    give "g"
+  end
+  if v11_ch is "H" then
+    give "h"
+  end
+  if v11_ch is "I" then
+    give "i"
+  end
+  if v11_ch is "J" then
+    give "j"
+  end
+  if v11_ch is "K" then
+    give "k"
+  end
+  if v11_ch is "L" then
+    give "l"
+  end
+  if v11_ch is "M" then
+    give "m"
+  end
+  if v11_ch is "N" then
+    give "n"
+  end
+  if v11_ch is "O" then
+    give "o"
+  end
+  if v11_ch is "P" then
+    give "p"
+  end
+  if v11_ch is "Q" then
+    give "q"
+  end
+  if v11_ch is "R" then
+    give "r"
+  end
+  if v11_ch is "S" then
+    give "s"
+  end
+  if v11_ch is "T" then
+    give "t"
+  end
+  if v11_ch is "U" then
+    give "u"
+  end
+  if v11_ch is "V" then
+    give "v"
+  end
+  if v11_ch is "W" then
+    give "w"
+  end
+  if v11_ch is "X" then
+    give "x"
+  end
+  if v11_ch is "Y" then
+    give "y"
+  end
+  if v11_ch is "Z" then
+    give "z"
+  end
+  give v11_ch
+end
+to rb_ascii_lower(v110_text)
+  let v110_out = ""
+  let v110_i = 0
+  while v110_i < length of v110_text
+    set v110_out to v110_out + rb_ascii_lower_char(text.slice(v110_text, v110_i, 1))
+    set v110_i to v110_i + 1
+  end
+  give v110_out
+end
+to rb_hex_val(v111_ch)
+  let v111_digits = "0123456789abcdef"
+  let v111_lower = rb_ascii_lower_char(v111_ch)
+  let v111_i = 0
+  while v111_i < length of v111_digits
+    if text.slice(v111_digits, v111_i, 1) is v111_lower then
+      give v111_i
+    end
+    set v111_i to v111_i + 1
+  end
+  give -1
+end
+to rb_hex4(v12_s, v12_start)
+  let v12_n = length of v12_s
+  if v12_start < 0 or v12_start + 4 > v12_n then
+    give {ok: no, value: 0}
+  end
+  let v12_val = 0
+  let v12_i = 0
+  while v12_i < 4
+    let v12_d = rb_hex_val(text.slice(v12_s, v12_start + v12_i, 1))
+    if v12_d < 0 then
+      give {ok: no, value: 0}
+    end
+    set v12_val to v12_val * 16 + v12_d
+    set v12_i to v12_i + 1
+  end
+  give {ok: yes, value: v12_val}
+end
+to rb_utf8_from_codepoint(v13_cp)
+  if v13_cp < 128 then
+    give bytes_text([v13_cp])
+  end
+  if v13_cp < 2048 then
+    give bytes_text([
+      192 + floor(v13_cp / 64),
+      128 + (v13_cp % 64)
+    ])
+  end
+  if v13_cp < 65536 then
+    give bytes_text([
+      224 + floor(v13_cp / 4096),
+      128 + (floor(v13_cp / 64) % 64),
+      128 + (v13_cp % 64)
+    ])
+  end
+  give bytes_text([
+    240 + floor(v13_cp / 262144),
+    128 + (floor(v13_cp / 4096) % 64),
+    128 + (floor(v13_cp / 64) % 64),
+    128 + (v13_cp % 64)
+  ])
+end
+to rb_jp_fail()
+  give {ok: no, v: nothing, i: -1}
+end
+to rb_jp_string(v14_s, v14_start)
+  // Scan raw runs between escapes and slice them once so long strings stay O(n)
+  // instead of repeated character-by-character concatenation.
+  let v14_n = length of v14_s
+  let v14_i = v14_start + 1
+  let v14_seg = v14_i
+  let v14_out = ""
+  while v14_i < v14_n
+    let v14_ch = text.slice(v14_s, v14_i, 1)
+    if v14_ch is "\"" then
+      if v14_i > v14_seg then
+        set v14_out to v14_out + text.slice(v14_s, v14_seg, v14_i - v14_seg)
+      end
+      give {ok: yes, v: rb_jstr(v14_out), i: v14_i + 1}
+    end
+    if v14_ch is "\\" then
+      if v14_i > v14_seg then
+        set v14_out to v14_out + text.slice(v14_s, v14_seg, v14_i - v14_seg)
+      end
+      if v14_i + 1 >= v14_n then
+        give rb_jp_fail()
+      end
+      let v14_esc = text.slice(v14_s, v14_i + 1, 1)
+      if v14_esc is "\"" then
+        set v14_out to v14_out + "\""
+        set v14_i to v14_i + 2
+      else
+        if v14_esc is "\\" then
+          set v14_out to v14_out + "\\"
+          set v14_i to v14_i + 2
+        else
+          if v14_esc is "/" then
+            set v14_out to v14_out + "/"
+            set v14_i to v14_i + 2
+          else
+            if v14_esc is "b" then
+              set v14_out to v14_out + bytes_text([8])
+              set v14_i to v14_i + 2
+            else
+              if v14_esc is "f" then
+                set v14_out to v14_out + bytes_text([12])
+                set v14_i to v14_i + 2
+              else
+                if v14_esc is "n" then
+                  set v14_out to v14_out + "\n"
+                  set v14_i to v14_i + 2
+                else
+                  if v14_esc is "r" then
+                    set v14_out to v14_out + "\r"
+                    set v14_i to v14_i + 2
+                  else
+                    if v14_esc is "t" then
+                      set v14_out to v14_out + "\t"
+                      set v14_i to v14_i + 2
+                    else
+                      if v14_esc is "u" then
+                        let v14_hr = rb_hex4(v14_s, v14_i + 2)
+                        if not v14_hr.ok then
+                          give rb_jp_fail()
+                        end
+                        let v14_cp = v14_hr.value
+                        if v14_cp >= 55296 and v14_cp <= 56319 then
+                          // High surrogate must be immediately followed by \uXXXX low surrogate.
+                          if v14_i + 11 >= v14_n then
+                            give rb_jp_fail()
+                          end
+                          if text.slice(v14_s, v14_i + 6, 1) is not "\\" then
+                            give rb_jp_fail()
+                          end
+                          if text.slice(v14_s, v14_i + 7, 1) is not "u" then
+                            give rb_jp_fail()
+                          end
+                          let v14_lr = rb_hex4(v14_s, v14_i + 8)
+                          if not v14_lr.ok then
+                            give rb_jp_fail()
+                          end
+                          let v14_low = v14_lr.value
+                          if v14_low < 56320 or v14_low > 57343 then
+                            give rb_jp_fail()
+                          end
+                          let v14_full = 65536 + (v14_cp - 55296) * 1024 + (v14_low - 56320)
+                          set v14_out to v14_out + rb_utf8_from_codepoint(v14_full)
+                          set v14_i to v14_i + 12
+                        else
+                          if v14_cp >= 56320 and v14_cp <= 57343 then
+                            give rb_jp_fail()
+                          end
+                          set v14_out to v14_out + rb_utf8_from_codepoint(v14_cp)
+                          set v14_i to v14_i + 6
+                        end
+                      else
+                        give rb_jp_fail()
+                      end
+                    end
+                  end
+                end
+              end
+            end
+          end
+        end
+      end
+      set v14_seg to v14_i
+    else
+      let v14_bytes = bytes_from_text(v14_ch)
+      if length of v14_bytes is 1 and v14_bytes[0] < 32 then
+        give rb_jp_fail()
+      end
+      set v14_i to v14_i + 1
+    end
+  end
+  give rb_jp_fail()
+end
+to rb_jp_number(v15_s, v15_start)
+  let v15_n = length of v15_s
+  let v15_i = v15_start
+  if rb_char_at(v15_s, v15_i) is "-" then
+    set v15_i to v15_i + 1
+  end
+  if v15_i >= v15_n then
+    give rb_jp_fail()
+  end
+  let v15_ch = text.slice(v15_s, v15_i, 1)
+  if v15_ch is "0" then
+    set v15_i to v15_i + 1
+    if rb_is_digit(rb_char_at(v15_s, v15_i)) then
+      give rb_jp_fail()
+    end
+  else
+    if v15_ch is "1" or v15_ch is "2" or v15_ch is "3" or v15_ch is "4" or v15_ch is "5" or v15_ch is "6" or v15_ch is "7" or v15_ch is "8" or v15_ch is "9" then
+      set v15_i to v15_i + 1
+      while rb_is_digit(rb_char_at(v15_s, v15_i))
+        set v15_i to v15_i + 1
+      end
+    else
+      give rb_jp_fail()
+    end
+  end
+  if rb_char_at(v15_s, v15_i) is "." then
+    set v15_i to v15_i + 1
+    if not rb_is_digit(rb_char_at(v15_s, v15_i)) then
+      give rb_jp_fail()
+    end
+    while rb_is_digit(rb_char_at(v15_s, v15_i))
+      set v15_i to v15_i + 1
+    end
+  end
+  if rb_char_at(v15_s, v15_i) is "e" or rb_char_at(v15_s, v15_i) is "E" then
+    set v15_i to v15_i + 1
+    if rb_char_at(v15_s, v15_i) is "+" or rb_char_at(v15_s, v15_i) is "-" then
+      set v15_i to v15_i + 1
+    end
+    if not rb_is_digit(rb_char_at(v15_s, v15_i)) then
+      give rb_jp_fail()
+    end
+    while rb_is_digit(rb_char_at(v15_s, v15_i))
+      set v15_i to v15_i + 1
+    end
+  end
+  if v15_i - v15_start > 128 then
+    give rb_jp_fail()
+  end
+  let v15_raw = text.slice(v15_s, v15_start, v15_i - v15_start)
+  let v15_num = 0
+  let v15_ok = yes
+  try
+    set v15_num to to_number(v15_raw)
+  catch
+    set v15_ok to no
+  end
+  if not v15_ok then
+    give rb_jp_fail()
+  end
+  // Reject values that cannot be represented exactly by the host number type.
+  if v15_num > 9007199254740991 or v15_num < -9007199254740991 then
+    give rb_jp_fail()
+  end
+  // Reject NaN/Infinity from numeric overflow or malformed coercion.
+  let v15_diff = v15_num - v15_num
+  if v15_diff is not 0 then
+    give rb_jp_fail()
+  end
+  let v15_txt = to_text(v15_num)
+  if v15_txt is "Infinity" or v15_txt is "-Infinity" or v15_txt is "NaN" or v15_txt is "nan" or v15_txt is "inf" or v15_txt is "-inf" then
+    give rb_jp_fail()
+  end
+  give {ok: yes, v: rb_jnum(v15_num), i: v15_i}
+end
+to rb_jp_scalar(v16_s, v16_start)
+  let v16_n = length of v16_s
+  let v16_i = v16_start
+  if v16_i >= v16_n then
+    give rb_jp_fail()
+  end
+  let v16_ch = text.slice(v16_s, v16_i, 1)
+  if v16_ch is "\"" then
+    give rb_jp_string(v16_s, v16_i)
+  end
+  if v16_ch is "-" or rb_is_digit(v16_ch) then
+    give rb_jp_number(v16_s, v16_i)
+  end
+  if v16_ch is "t" then
+    if rb_starts_with_at(v16_s, v16_i, "true") then
+      give {ok: yes, v: rb_jbool(yes), i: v16_i + 4}
+    end
+    give rb_jp_fail()
+  end
+  if v16_ch is "f" then
+    if rb_starts_with_at(v16_s, v16_i, "false") then
+      give {ok: yes, v: rb_jbool(no), i: v16_i + 5}
+    end
+    give rb_jp_fail()
+  end
+  if v16_ch is "n" then
+    if rb_starts_with_at(v16_s, v16_i, "null") then
+      give {ok: yes, v: rb_jnull(), i: v16_i + 4}
+    end
+    give rb_jp_fail()
+  end
+  give rb_jp_fail()
+end
+to rb_json_buf_materialize(v17_buf, v17_pool)
+  let rb_materialized_entries = []
+  let v17_acc = 0
+  let v17_i = 0
+  let v17_n = length of v17_buf
+  while v17_i < v17_n
+    let v17_ch = text.slice(v17_buf, v17_i, 1)
+    if v17_ch is "," then
+      append("rb_materialized_entries", v17_pool[v17_acc])
+      set v17_acc to 0
+    else
+      set v17_acc to v17_acc * 10 + to_number(v17_ch)
+    end
+    set v17_i to v17_i + 1
+  end
+  give rb_materialized_entries
+end
+to rb_stack_replace_top(v18_stack, v18_top)
+  if length of v18_stack is 1 then
+    give [v18_top]
+  end
+  let v18_idx = (length of v18_stack) - 1
+  give push(rb_take(v18_stack, v18_idx), v18_top)
+end
+to rb_json_attach_index(v19_stack, v19_idx)
+  if length of v19_stack is 0 then
+    give {stack: [], root_index: v19_idx, has_root: yes}
+  end
+  let v19_top_i = (length of v19_stack) - 1
+  let v19_top = v19_stack[v19_top_i]
+  let v19_nf = {
+    kind: v19_top.kind,
+    state: "comma_or_end",
+    key: "",
+    buf: v19_top.buf + to_text(v19_idx) + ","
+  }
+  if length of v19_stack is 1 then
+    give {stack: [v19_nf], root_index: -1, has_root: no}
+  end
+  let v19_rest = rb_take(v19_stack, v19_top_i)
+  give {stack: push(v19_rest, v19_nf), root_index: -1, has_root: no}
+end
+to rb_json_pop_container(v20_stack, v20_pool)
+  let v20_idx = (length of v20_stack) - 1
+  let v20_top = v20_stack[v20_idx]
+  let v20_rest = []
+  if v20_idx > 0 then
+    set v20_rest to rb_take(v20_stack, v20_idx)
+  end
+  if v20_top.kind is "array" then
+    let v20_xs = rb_json_buf_materialize(v20_top.buf, v20_pool)
+    give {stack: v20_rest, value: rb_jarr(v20_xs)}
+  end
+  let v20_fs = rb_json_buf_materialize(v20_top.buf, v20_pool)
+  give {stack: v20_rest, value: rb_jobj(v20_fs)}
+end
+to rb_json_parse_inner(v21_s)
+  if not is_text(v21_s) then
+    give nothing
+  end
+  if length of bytes_from_text(v21_s) > 1048576 then
+    give nothing
+  end
+  let v21_n = length of v21_s
+  let v21_i = 0
+  let v21_stack = []
+  let v21_pool = []
+  let v21_root_idx = -1
+  let v21_has_root = no
+  let v21_ok = yes
+  let v21_done = no
+  while not v21_done and length of v21_pool <= 8192
+    set v21_i to rb_skip_ws(v21_s, v21_i)
+    if v21_i >= v21_n then
+      if length of v21_stack > 0 or not v21_has_root then
+        set v21_ok to no
+      end
+      set v21_done to yes
+    else
+      let v21_ch = rb_char_at(v21_s, v21_i)
+      if length of v21_stack is 0 then
+        if v21_has_root then
+          set v21_ok to no
+          set v21_done to yes
+        else
+          if v21_ch is "{" then
+            set v21_stack to push(v21_stack, {kind: "object", state: "key_or_end", key: "", buf: ""})
+            if length of v21_stack > 128 then
+              set v21_ok to no
+              set v21_done to yes
+            end
+            set v21_i to v21_i + 1
+          else
+            if v21_ch is "[" then
+              set v21_stack to push(v21_stack, {kind: "array", state: "value_or_end", key: "", buf: ""})
+              if length of v21_stack > 128 then
+                set v21_ok to no
+                set v21_done to yes
+              end
+              set v21_i to v21_i + 1
+            else
+              let v21_sc = rb_jp_scalar(v21_s, v21_i)
+              if not v21_sc.ok then
+                set v21_ok to no
+                set v21_done to yes
+              else
+                append("v21_pool", v21_sc.v)
+                set v21_root_idx to (length of v21_pool) - 1
+                set v21_has_root to yes
+                set v21_i to v21_sc.i
+              end
+            end
+          end
+        end
+      else
+        let v21_top_i = (length of v21_stack) - 1
+        let v21_top = v21_stack[v21_top_i]
+        if v21_top.kind is "array" then
+          if v21_top.state is "comma_or_end" then
+            if v21_ch is "," then
+              set v21_stack to rb_stack_replace_top(v21_stack, {
+                kind: "array", state: "value", key: "", buf: v21_top.buf
+              })
+              set v21_i to v21_i + 1
+            else
+              if v21_ch is "]" then
+                let v21_pop = rb_json_pop_container(v21_stack, v21_pool)
+                if length of v21_pop.stack > 0 then
+                  let v21_ptop = v21_pop.stack[(length of v21_pop.stack) - 1]
+                  if v21_ptop.kind is "object" then
+                    append("v21_pool", {k: v21_ptop.key, v: v21_pop.value})
+                  else
+                    append("v21_pool", v21_pop.value)
+                  end
+                else
+                  append("v21_pool", v21_pop.value)
+                end
+                let v21_idx = (length of v21_pool) - 1
+                let v21_att = rb_json_attach_index(v21_pop.stack, v21_idx)
+                set v21_stack to v21_att.stack
+                if v21_att.has_root then
+                  set v21_root_idx to v21_att.root_index
+                  set v21_has_root to yes
+                end
+                set v21_i to v21_i + 1
+              else
+                set v21_ok to no
+                set v21_done to yes
+              end
+            end
+          else
+            if v21_top.state is "value_or_end" and v21_ch is "]" then
+              let v21_pop = rb_json_pop_container(v21_stack, v21_pool)
+              if length of v21_pop.stack > 0 then
+                let v21_ptop = v21_pop.stack[(length of v21_pop.stack) - 1]
+                if v21_ptop.kind is "object" then
+                  append("v21_pool", {k: v21_ptop.key, v: v21_pop.value})
+                else
+                  append("v21_pool", v21_pop.value)
+                end
+              else
+                append("v21_pool", v21_pop.value)
+              end
+              let v21_idx = (length of v21_pool) - 1
+              let v21_att = rb_json_attach_index(v21_pop.stack, v21_idx)
+              set v21_stack to v21_att.stack
+              if v21_att.has_root then
+                set v21_root_idx to v21_att.root_index
+                set v21_has_root to yes
+              end
+              set v21_i to v21_i + 1
+            else
+              if v21_ch is "{" then
+                set v21_stack to push(v21_stack, {kind: "object", state: "key_or_end", key: "", buf: ""})
+                if length of v21_stack > 128 then
+                  set v21_ok to no
+                  set v21_done to yes
+                end
+                set v21_i to v21_i + 1
+              else
+                if v21_ch is "[" then
+                  set v21_stack to push(v21_stack, {kind: "array", state: "value_or_end", key: "", buf: ""})
+                  if length of v21_stack > 128 then
+                    set v21_ok to no
+                    set v21_done to yes
+                  end
+                  set v21_i to v21_i + 1
+                else
+                  if v21_ch is "]" or v21_ch is "}" or v21_ch is ":" or v21_ch is "," then
+                    set v21_ok to no
+                    set v21_done to yes
+                  else
+                    let v21_sc = rb_jp_scalar(v21_s, v21_i)
+                    if not v21_sc.ok then
+                      set v21_ok to no
+                      set v21_done to yes
+                    else
+                      append("v21_pool", v21_sc.v)
+                      let v21_idx = (length of v21_pool) - 1
+                      let v21_att = rb_json_attach_index(v21_stack, v21_idx)
+                      set v21_stack to v21_att.stack
+                      if v21_att.has_root then
+                        set v21_root_idx to v21_att.root_index
+                        set v21_has_root to yes
+                      end
+                      set v21_i to v21_sc.i
+                    end
+                  end
+                end
+              end
+            end
+          end
+        else
+          if v21_top.state is "key_or_end" or v21_top.state is "key" then
+            if v21_top.state is "key_or_end" and v21_ch is "}" then
+              let v21_pop = rb_json_pop_container(v21_stack, v21_pool)
+              if length of v21_pop.stack > 0 then
+                let v21_ptop = v21_pop.stack[(length of v21_pop.stack) - 1]
+                if v21_ptop.kind is "object" then
+                  append("v21_pool", {k: v21_ptop.key, v: v21_pop.value})
+                else
+                  append("v21_pool", v21_pop.value)
+                end
+              else
+                append("v21_pool", v21_pop.value)
+              end
+              let v21_idx = (length of v21_pool) - 1
+              let v21_att = rb_json_attach_index(v21_pop.stack, v21_idx)
+              set v21_stack to v21_att.stack
+              if v21_att.has_root then
+                set v21_root_idx to v21_att.root_index
+                set v21_has_root to yes
+              end
+              set v21_i to v21_i + 1
+            else
+              if v21_ch is "\"" then
+                let v21_kr = rb_jp_string(v21_s, v21_i)
+                if not v21_kr.ok then
+                  set v21_ok to no
+                  set v21_done to yes
+                else
+                  set v21_stack to rb_stack_replace_top(v21_stack, {
+                    kind: "object", state: "colon", key: v21_kr.v.s, buf: v21_top.buf
+                  })
+                  set v21_i to v21_kr.i
+                end
+              else
+                set v21_ok to no
+                set v21_done to yes
+              end
+            end
+          else
+            if v21_top.state is "colon" then
+              if v21_ch is ":" then
+                set v21_stack to rb_stack_replace_top(v21_stack, {
+                  kind: "object", state: "value", key: v21_top.key, buf: v21_top.buf
+                })
+                set v21_i to v21_i + 1
+              else
+                set v21_ok to no
+                set v21_done to yes
+              end
+            else
+              if v21_top.state is "comma_or_end" then
+                if v21_ch is "," then
+                  set v21_stack to rb_stack_replace_top(v21_stack, {
+                    kind: "object", state: "key", key: "", buf: v21_top.buf
+                  })
+                  set v21_i to v21_i + 1
+                else
+                  if v21_ch is "}" then
+                    let v21_pop = rb_json_pop_container(v21_stack, v21_pool)
+                    if length of v21_pop.stack > 0 then
+                      let v21_ptop = v21_pop.stack[(length of v21_pop.stack) - 1]
+                      if v21_ptop.kind is "object" then
+                        append("v21_pool", {k: v21_ptop.key, v: v21_pop.value})
+                      else
+                        append("v21_pool", v21_pop.value)
+                      end
+                    else
+                      append("v21_pool", v21_pop.value)
+                    end
+                    let v21_idx = (length of v21_pool) - 1
+                    let v21_att = rb_json_attach_index(v21_pop.stack, v21_idx)
+                    set v21_stack to v21_att.stack
+                    if v21_att.has_root then
+                      set v21_root_idx to v21_att.root_index
+                      set v21_has_root to yes
+                    end
+                    set v21_i to v21_i + 1
+                  else
+                    set v21_ok to no
+                    set v21_done to yes
+                  end
+                end
+              else
+                if v21_ch is "{" then
+                  set v21_stack to push(v21_stack, {kind: "object", state: "key_or_end", key: "", buf: ""})
+                  if length of v21_stack > 128 then
+                    set v21_ok to no
+                    set v21_done to yes
+                  end
+                  set v21_i to v21_i + 1
+                else
+                  if v21_ch is "[" then
+                    set v21_stack to push(v21_stack, {kind: "array", state: "value_or_end", key: "", buf: ""})
+                    if length of v21_stack > 128 then
+                      set v21_ok to no
+                      set v21_done to yes
+                    end
+                    set v21_i to v21_i + 1
+                  else
+                    if v21_ch is "]" or v21_ch is "}" or v21_ch is ":" or v21_ch is "," then
+                      set v21_ok to no
+                      set v21_done to yes
+                    else
+                      let v21_sc = rb_jp_scalar(v21_s, v21_i)
+                      if not v21_sc.ok then
+                        set v21_ok to no
+                        set v21_done to yes
+                      else
+                        // Object fields are stored as {k, v} entries in the pool.
+                        append("v21_pool", {k: v21_top.key, v: v21_sc.v})
+                        let v21_idx = (length of v21_pool) - 1
+                        let v21_att = rb_json_attach_index(v21_stack, v21_idx)
+                        set v21_stack to v21_att.stack
+                        if v21_att.has_root then
+                          set v21_root_idx to v21_att.root_index
+                          set v21_has_root to yes
+                        end
+                        set v21_i to v21_sc.i
+                      end
+                    end
+                  end
+                end
+              end
+            end
+          end
+        end
+      end
+    end
+  end
+  if not v21_ok or not v21_has_root or length of v21_stack > 0 or length of v21_pool > 8192 then
+    give nothing
+  end
+  let v21_end = rb_skip_ws(v21_s, v21_i)
+  if v21_end is not v21_n then
+    give nothing
+  end
+  give v21_pool[v21_root_idx]
+end
+to rb_json_parse(v21_s)
+  let v21_result = nothing
+  try
+    set v21_result to rb_json_parse_inner(v21_s)
+  catch
+    give nothing
+  end
+  give v21_result
+end
+to rb_hex_byte(v201_b)
+  let v201_digits = "0123456789abcdef"
+  let v201_hi = text.slice(v201_digits, floor(v201_b / 16), 1)
+  let v201_lo = text.slice(v201_digits, v201_b % 16, 1)
+  give v201_hi + v201_lo
+end
+to rb_escape_char(v21_ch)
+  if v21_ch is "\"" then
+    give "\\\""
+  end
+  if v21_ch is "\\" then
+    give "\\\\"
+  end
+  if v21_ch is "\n" then
+    give "\\n"
+  end
+  if v21_ch is "\r" then
+    give "\\r"
+  end
+  if v21_ch is "\t" then
+    give "\\t"
+  end
+  if v21_ch is bytes_text([8]) then
+    give "\\b"
+  end
+  if v21_ch is bytes_text([12]) then
+    give "\\f"
+  end
+  let v21_bytes = bytes_from_text(v21_ch)
+  if length of v21_bytes is 1 and v21_bytes[0] < 32 then
+    give "\\u00" + rb_hex_byte(v21_bytes[0])
+  end
+  give v21_ch
+end
+to rb_json_escape(v22_s)
+  let v22_n = length of v22_s
+  let v22_out = ""
+  let v22_i = 0
+  let v22_seg = 0
+  while v22_i < v22_n
+    let v22_ch = text.slice(v22_s, v22_i, 1)
+    let v22_need = no
+    if v22_ch is "\"" or v22_ch is "\\" or v22_ch is "\n" or v22_ch is "\r" or v22_ch is "\t" or v22_ch is bytes_text([8]) or v22_ch is bytes_text([12]) then
+      set v22_need to yes
+    else
+      let v22_b = bytes_from_text(v22_ch)
+      if length of v22_b is 1 and v22_b[0] < 32 then
+        set v22_need to yes
+      end
+    end
+    if v22_need then
+      if v22_i > v22_seg then
+        set v22_out to v22_out + text.slice(v22_s, v22_seg, v22_i - v22_seg)
+      end
+      set v22_out to v22_out + rb_escape_char(v22_ch)
+      set v22_seg to v22_i + 1
+    end
+    set v22_i to v22_i + 1
+  end
+  if v22_n > v22_seg then
+    set v22_out to v22_out + text.slice(v22_s, v22_seg, v22_n - v22_seg)
+  end
+  give v22_out
+end
+to rb_json_encode(v25_value)
+  // Explicit task stack with per-container cursors keeps stack depth O(nesting)
+  // instead of materializing every child of a container at once.
+  let v25_stack = [{op: "value", text: "", v: v25_value, xs: [], fs: [], idx: 0}]
+  let v25_out = ""
+  while length of v25_stack > 0
+    let v25_top_i = (length of v25_stack) - 1
+    let v25_task = v25_stack[v25_top_i]
+    set v25_stack to rb_take(v25_stack, v25_top_i)
+    if v25_task.op is "text" then
+      set v25_out to v25_out + v25_task.text
+    else
+      if v25_task.op is "array_next" then
+        if v25_task.idx < length of v25_task.xs then
+          if v25_task.idx > 0 then
+            set v25_out to v25_out + ","
+          end
+          set v25_stack to push(v25_stack, {
+            op: "array_next", text: "", v: rb_jnull(), xs: v25_task.xs, fs: [], idx: v25_task.idx + 1
+          })
+          set v25_stack to push(v25_stack, {op: "value", text: "", v: v25_task.xs[v25_task.idx], xs: [], fs: [], idx: 0})
+        else
+          set v25_out to v25_out + "]"
+        end
+      else
+        if v25_task.op is "object_next" then
+          if v25_task.idx < length of v25_task.fs then
+            if v25_task.idx > 0 then
+              set v25_out to v25_out + ","
+            end
+            let v25_field = v25_task.fs[v25_task.idx]
+            set v25_out to v25_out + "\"" + rb_json_escape(v25_field.k) + "\":"
+            set v25_stack to push(v25_stack, {
+              op: "object_next", text: "", v: rb_jnull(), xs: [], fs: v25_task.fs, idx: v25_task.idx + 1
+            })
+            set v25_stack to push(v25_stack, {op: "value", text: "", v: v25_field.v, xs: [], fs: [], idx: 0})
+          else
+            set v25_out to v25_out + "}"
+          end
+        else
+          let v25_val = v25_task.v
+          if v25_val.kind is "null" then
+            set v25_out to v25_out + "null"
+          else
+            if v25_val.kind is "bool" then
+              if v25_val.b then
+                set v25_out to v25_out + "true"
+              else
+                set v25_out to v25_out + "false"
+              end
+            else
+              if v25_val.kind is "number" then
+                let v25_num = v25_val.n
+                if (v25_num - v25_num) is not 0 then
+                  set v25_out to v25_out + "null"
+                else
+                  set v25_out to v25_out + to_text(v25_num)
+                end
+              else
+                if v25_val.kind is "string" then
+                  set v25_out to v25_out + "\"" + rb_json_escape(v25_val.s) + "\""
+                else
+                  if v25_val.kind is "array" then
+                    if length of v25_val.xs is 0 then
+                      set v25_out to v25_out + "[]"
+                    else
+                      set v25_out to v25_out + "["
+                      set v25_stack to push(v25_stack, {
+                        op: "array_next", text: "", v: rb_jnull(), xs: v25_val.xs, fs: [], idx: 0
+                      })
+                    end
+                  else
+                    if length of v25_val.fs is 0 then
+                      set v25_out to v25_out + "{}"
+                    else
+                      set v25_out to v25_out + "{"
+                      set v25_stack to push(v25_stack, {
+                        op: "object_next", text: "", v: rb_jnull(), xs: [], fs: v25_val.fs, idx: 0
+                      })
+                    end
+                  end
+                end
+              end
+            end
+          end
+        end
+      end
+    end
+  end
+  give v25_out
+end
+to rb_take(v26_xs, v26_count)
+  let v26_out = []
+  let v26_i = 0
+  while v26_i < v26_count and v26_i < length of v26_xs
+    append("v26_out", v26_xs[v26_i])
+    set v26_i to v26_i + 1
+  end
+  give v26_out
+end
+to rb_as_array(v27_v)
+  if v27_v is nothing then
+    give nothing
+  end
+  if v27_v.kind is "array" then
+    give v27_v.xs
+  end
+  give nothing
+end
+to rb_as_object(v28_v)
+  if v28_v is nothing then
+    give nothing
+  end
+  if v28_v.kind is "object" then
+    give v28_v.fs
+  end
+  give nothing
+end
+to rb_as_string(v29_v)
+  if v29_v is nothing then
+    give nothing
+  end
+  if v29_v.kind is "string" then
+    give v29_v.s
+  end
+  give nothing
+end
+to rb_as_number(v30_v)
+  if v30_v is nothing then
+    give nothing
+  end
+  if v30_v.kind is "number" then
+    give v30_v.n
+  end
+  give nothing
+end
+to rb_field(v31_fields, v31_key)
+  let v31_i = 0
+  let v31_found = nothing
+  while v31_i < length of v31_fields
+    if v31_fields[v31_i].k is v31_key then
+      // Duplicate object keys follow the JSON.parse convention: last wins.
+      set v31_found to v31_fields[v31_i].v
+    end
+    set v31_i to v31_i + 1
+  end
+  give v31_found
+end
+to rb_get_string_checked(v34_fields, v34_key)
+  let v34_v = rb_field(v34_fields, v34_key)
+  if v34_v is nothing then
+    give {ok: no, value: ""}
+  end
+  if v34_v.kind is not "string" then
+    give {ok: no, value: ""}
+  end
+  give {ok: yes, value: v34_v.s}
+end
+to rb_has_control_chars(v_chk_s)
+  let v_chk_b = bytes_from_text(v_chk_s)
+  let v_chk_i = 0
+  while v_chk_i < length of v_chk_b
+    if v_chk_b[v_chk_i] < 32 or v_chk_b[v_chk_i] is 127 then
+      give yes
+    end
+    set v_chk_i to v_chk_i + 1
+  end
+  give no
+end
+to rb_get_nonempty_string_checked(v35_fields, v35_key)
+  let v35_r = rb_get_string_checked(v35_fields, v35_key)
+  if not v35_r.ok then
+    give {ok: no, value: ""}
+  end
+  let v35_trimmed = rb_trim(v35_r.value)
+  if length of v35_trimmed is 0 or v35_trimmed is not v35_r.value then
+    give {ok: no, value: ""}
+  end
+  if length of bytes_from_text(v35_trimmed) > 8192 then
+    give {ok: no, value: ""}
+  end
+  if rb_has_control_chars(v35_trimmed) then
+    give {ok: no, value: ""}
+  end
+  give v35_r
+end
+to rb_get_int_checked(v36_fields, v36_key)
+  let v36_v = rb_field(v36_fields, v36_key)
+  if v36_v is nothing then
+    give {ok: no, value: 0}
+  end
+  if v36_v.kind is not "number" then
+    give {ok: no, value: 0}
+  end
+  let v36_n = v36_v.n
+  if not (v36_n is floor(v36_n)) then
+    give {ok: no, value: 0}
+  end
+  if v36_n < 0 or v36_n > 2147483647 then
+    give {ok: no, value: 0}
+  end
+  give {ok: yes, value: v36_n}
+end
+to rb_new_state()
+  give {initialized: no, shutdown: no, exited: no, documents: []}
+end
+to rb_doc_by_uri(v37_docs, v37_uri)
+  let v37_i = 0
+  let v37_found = nothing
+  let v37_done = no
+  while not v37_done and v37_i < length of v37_docs
+    if v37_docs[v37_i].uri is v37_uri then
+      set v37_found to v37_docs[v37_i]
+      set v37_done to yes
+    else
+      set v37_i to v37_i + 1
+    end
+  end
+  give v37_found
+end
+to rb_upsert_document(v38_docs, v38_doc)
+  let v38_out = []
+  let v38_found = no
+  for each v38_d in v38_docs
+    if v38_d.uri is v38_doc.uri then
+      append("v38_out", v38_doc)
+      set v38_found to yes
+    else
+      append("v38_out", v38_d)
+    end
+  end
+  if not v38_found then
+    append("v38_out", v38_doc)
+  end
+  give v38_out
+end
+to rb_change_document(v39_docs, v39_uri, v39_version, v39_text)
+  let v39_out = []
+  for each v39_d in v39_docs
+    if v39_d.uri is v39_uri then
+      append("v39_out", {uri: v39_d.uri, language_id: v39_d.language_id, version: v39_version, text: v39_text})
+    else
+      append("v39_out", v39_d)
+    end
+  end
+  give v39_out
+end
+to rb_json_response(v40_id, v40_result)
+  give rb_json_encode(rb_jobj([
+    {k: "jsonrpc", v: rb_jstr("2.0")},
+    {k: "id", v: v40_id},
+    {k: "result", v: v40_result}
+  ]))
+end
+to rb_json_error(v41_id, v41_code, v41_message)
+  let v41_id_val = rb_jnull()
+  if v41_id is not nothing then
+    set v41_id_val to v41_id
+  end
+  give rb_json_encode(rb_jobj([
+    {k: "jsonrpc", v: rb_jstr("2.0")},
+    {k: "id", v: v41_id_val},
+    {k: "error", v: rb_jobj([
+      {k: "code", v: rb_jnum(v41_code)},
+      {k: "message", v: rb_jstr(v41_message)}
+    ])}
+  ]))
+end
+to rb_initialize_result()
+  give rb_jobj([
+    {k: "capabilities", v: rb_jobj([
+      {k: "textDocumentSync", v: rb_jnum(1)},
+      {k: "positionEncoding", v: rb_jstr("utf-16")},
+      {k: "serverInfo", v: rb_jobj([
+        {k: "name", v: rb_jstr("rb-lsp")},
+        {k: "version", v: rb_jstr("0.1.0")}
+      ])}
+    ])}
+  ])
+end
+to rb_utf16_units(v42_ch)
+  let v42_b = bytes_from_text(v42_ch)
+  if length of v42_b is 4 then
+    give 2
+  end
+  give 1
+end
+to rb_line_start_index(v43_s, v43_line)
+  if v43_line < 0 then
+    give -1
+  end
+  if v43_line is 0 then
+    give 0
+  end
+  let v43_n = length of v43_s
+  let v43_i = 0
+  let v43_cur = 0
+  while v43_i < v43_n
+    let v43_ch = text.slice(v43_s, v43_i, 1)
+    if v43_ch is "\r" then
+      if rb_char_at(v43_s, v43_i + 1) is "\n" then
+        set v43_i to v43_i + 2
+      else
+        set v43_i to v43_i + 1
+      end
+      set v43_cur to v43_cur + 1
+      if v43_cur is v43_line then
+        give v43_i
+      end
+    else
+      if v43_ch is "\n" then
+        set v43_i to v43_i + 1
+        set v43_cur to v43_cur + 1
+        if v43_cur is v43_line then
+          give v43_i
+        end
+      else
+        set v43_i to v43_i + 1
+      end
+    end
+  end
+  give -1
+end
+to rb_position_index(v44_s, v44_line, v44_char)
+  let v44_ls = rb_line_start_index(v44_s, v44_line)
+  if v44_ls < 0 then
+    give -1
+  end
+  let v44_n = length of v44_s
+  let v44_i = v44_ls
+  let v44_units = 0
+  while v44_i < v44_n
+    let v44_ch = text.slice(v44_s, v44_i, 1)
+    if v44_ch is "\r" then
+      // End-of-line position is at the CR; positions inside CRLF are invalid.
+      if v44_units is v44_char then
+        give v44_i
+      end
+      give -1
+    end
+    if v44_ch is "\n" then
+      if v44_units is v44_char then
+        give v44_i
+      end
+      give -1
+    end
+    if v44_units is v44_char then
+      give v44_i
+    end
+    let v44_w = rb_utf16_units(v44_ch)
+    if v44_units + v44_w > v44_char then
+      give -1
+    end
+    set v44_units to v44_units + v44_w
+    set v44_i to v44_i + 1
+  end
+  if v44_units is v44_char then
+    give v44_i
+  end
+  give -1
+end
+to rb_position_field_checked(v45_fields, v45_key)
+  let v45_p = rb_field(v45_fields, v45_key)
+  if v45_p is nothing then
+    give {ok: no, line: 0, character: 0}
+  end
+  if v45_p.kind is not "object" then
+    give {ok: no, line: 0, character: 0}
+  end
+  let v45_l = rb_get_int_checked(v45_p.fs, "line")
+  let v45_c = rb_get_int_checked(v45_p.fs, "character")
+  if not v45_l.ok or not v45_c.ok then
+    give {ok: no, line: 0, character: 0}
+  end
+  give {ok: yes, line: v45_l.value, character: v45_c.value}
+end
+to rb_utf16_length(v46_s, v46_start, v46_end)
+  let v46_i = v46_start
+  let v46_units = 0
+  while v46_i < v46_end
+    set v46_units to v46_units + rb_utf16_units(text.slice(v46_s, v46_i, 1))
+    set v46_i to v46_i + 1
+  end
+  give v46_units
+end
+to rb_docs_text_bytes(v_dtb_docs)
+  let v_dtb_total = 0
+  let v_dtb_i = 0
+  while v_dtb_i < length of v_dtb_docs
+    let v_dtb_len = length of bytes_from_text(v_dtb_docs[v_dtb_i].text)
+    set v_dtb_total to v_dtb_total + v_dtb_len
+    set v_dtb_i to v_dtb_i + 1
+  end
+  give v_dtb_total
+end
+to rb_open_document(v47_state, v47_params)
+  if v47_state.exited then
+    give {ok: no, state: v47_state, message: "Invalid params"}
+  end
+  if v47_state.shutdown then
+    give {ok: no, state: v47_state, message: "Invalid params"}
+  end
+  if v47_params is nothing then
+    give {ok: no, state: v47_state, message: "Invalid params"}
+  end
+  if v47_params.kind is not "object" then
+    give {ok: no, state: v47_state, message: "Invalid params"}
+  end
+  let v47_td = rb_field(v47_params.fs, "textDocument")
+  if v47_td is nothing then
+    give {ok: no, state: v47_state, message: "Invalid params"}
+  end
+  if v47_td.kind is not "object" then
+    give {ok: no, state: v47_state, message: "Invalid params"}
+  end
+  let v47_uri = rb_get_nonempty_string_checked(v47_td.fs, "uri")
+  let v47_lang = rb_get_nonempty_string_checked(v47_td.fs, "languageId")
+  let v47_ver = rb_get_int_checked(v47_td.fs, "version")
+  let v47_text = rb_get_string_checked(v47_td.fs, "text")
+  if not v47_uri.ok or not v47_lang.ok or not v47_ver.ok or not v47_text.ok then
+    give {ok: no, state: v47_state, message: "Invalid params"}
+  end
+  if length of bytes_from_text(v47_lang.value) > 256 then
+    give {ok: no, state: v47_state, message: "Invalid params"}
+  end
+  if length of bytes_from_text(v47_text.value) > 1048576 then
+    give {ok: no, state: v47_state, message: "Invalid params"}
+  end
+  let v47_old = rb_doc_by_uri(v47_state.documents, v47_uri.value)
+  let v47_total = rb_docs_text_bytes(v47_state.documents)
+  if v47_old is not nothing then
+    if v47_ver.value <= v47_old.version then
+      give {ok: no, state: v47_state, message: "Invalid params"}
+    end
+    let v47_old_len = length of bytes_from_text(v47_old.text)
+    set v47_total to v47_total - v47_old_len
+  else
+    if length of v47_state.documents >= 1024 then
+      give {ok: no, state: v47_state, message: "Invalid params"}
+    end
+  end
+  let v47_new_len = length of bytes_from_text(v47_text.value)
+  set v47_total to v47_total + v47_new_len
+  if v47_total > 8388608 then
+    give {ok: no, state: v47_state, message: "Invalid params"}
+  end
+  let v47_doc = {
+    uri: v47_uri.value,
+    language_id: v47_lang.value,
+    version: v47_ver.value,
+    text: v47_text.value
+  }
+  give {
+    ok: yes,
+    state: {
+      initialized: v47_state.initialized,
+      shutdown: v47_state.shutdown,
+      exited: v47_state.exited,
+      documents: rb_upsert_document(v47_state.documents, v47_doc)
+    },
+    message: ""
+  }
+end
+to rb_apply_content_change(v48_text, v48_change)
+  if v48_change is nothing then
+    give {ok: no, text: v48_text}
+  end
+  if v48_change.kind is not "object" then
+    give {ok: no, text: v48_text}
+  end
+  let v48_text_r = rb_get_string_checked(v48_change.fs, "text")
+  if not v48_text_r.ok then
+    give {ok: no, text: v48_text}
+  end
+  let v48_range = rb_field(v48_change.fs, "range")
+  if v48_range is nothing then
+    if rb_field(v48_change.fs, "rangeLength") is not nothing then
+      give {ok: no, text: v48_text}
+    end
+    give {ok: yes, text: v48_text_r.value}
+  end
+  if v48_range.kind is not "object" then
+    give {ok: no, text: v48_text}
+  end
+  let v48_start = rb_position_field_checked(v48_range.fs, "start")
+  let v48_end = rb_position_field_checked(v48_range.fs, "end")
+  if not v48_start.ok or not v48_end.ok then
+    give {ok: no, text: v48_text}
+  end
+  let v48_si = rb_position_index(v48_text, v48_start.line, v48_start.character)
+  let v48_ei = rb_position_index(v48_text, v48_end.line, v48_end.character)
+  if v48_si < 0 or v48_ei < 0 or v48_ei < v48_si then
+    give {ok: no, text: v48_text}
+  end
+  let v48_rl = rb_field(v48_change.fs, "rangeLength")
+  if v48_rl is not nothing then
+    if v48_rl.kind is not "number" then
+      give {ok: no, text: v48_text}
+    end
+    if not (v48_rl.n is floor(v48_rl.n)) or v48_rl.n < 0 then
+      give {ok: no, text: v48_text}
+    end
+    if v48_rl.n is not rb_utf16_length(v48_text, v48_si, v48_ei) then
+      give {ok: no, text: v48_text}
+    end
+  end
+  let v48_prefix = text.slice(v48_text, 0, v48_si)
+  let v48_suffix = text.slice(v48_text, v48_ei, (length of v48_text) - v48_ei)
+  give {ok: yes, text: v48_prefix + v48_text_r.value + v48_suffix}
+end
+to rb_change_document_message(v49_state, v49_params)
+  if v49_state.exited then
+    give {ok: no, state: v49_state, message: "Invalid params"}
+  end
+  if v49_state.shutdown then
+    give {ok: no, state: v49_state, message: "Invalid params"}
+  end
+  if v49_params is nothing then
+    give {ok: no, state: v49_state, message: "Invalid params"}
+  end
+  if v49_params.kind is not "object" then
+    give {ok: no, state: v49_state, message: "Invalid params"}
+  end
+  let v49_td = rb_field(v49_params.fs, "textDocument")
+  if v49_td is nothing then
+    give {ok: no, state: v49_state, message: "Invalid params"}
+  end
+  if v49_td.kind is not "object" then
+    give {ok: no, state: v49_state, message: "Invalid params"}
+  end
+  let v49_uri = rb_get_nonempty_string_checked(v49_td.fs, "uri")
+  let v49_ver = rb_get_int_checked(v49_td.fs, "version")
+  if not v49_uri.ok or not v49_ver.ok then
+    give {ok: no, state: v49_state, message: "Invalid params"}
+  end
+  let v49_old = rb_doc_by_uri(v49_state.documents, v49_uri.value)
+  if v49_old is nothing then
+    give {ok: no, state: v49_state, message: "Invalid params"}
+  end
+  if v49_ver.value <= v49_old.version then
+    give {ok: no, state: v49_state, message: "Invalid params"}
+  end
+  let v49_changes_v = rb_field(v49_params.fs, "contentChanges")
+  if v49_changes_v is nothing then
+    give {ok: no, state: v49_state, message: "Invalid params"}
+  end
+  if v49_changes_v.kind is not "array" then
+    give {ok: no, state: v49_state, message: "Invalid params"}
+  end
+  if length of v49_changes_v.xs is 0 then
+    give {ok: no, state: v49_state, message: "Invalid params"}
+  end
+  if length of v49_changes_v.xs > 1024 then
+    give {ok: no, state: v49_state, message: "Invalid params"}
+  end
+  let v49_text = v49_old.text
+  let v49_i = 0
+  while v49_i < length of v49_changes_v.xs
+    let v49_applied = rb_apply_content_change(v49_text, v49_changes_v.xs[v49_i])
+    if not v49_applied.ok then
+      give {ok: no, state: v49_state, message: "Invalid params"}
+    end
+    set v49_text to v49_applied.text
+    if length of bytes_from_text(v49_text) > 1048576 then
+      give {ok: no, state: v49_state, message: "Invalid params"}
+    end
+    set v49_i to v49_i + 1
+  end
+  let v49_total = rb_docs_text_bytes(v49_state.documents)
+  let v49_old_len = length of bytes_from_text(v49_old.text)
+  let v49_new_len = length of bytes_from_text(v49_text)
+  set v49_total to v49_total - v49_old_len
+  set v49_total to v49_total + v49_new_len
+  if v49_total > 8388608 then
+    give {ok: no, state: v49_state, message: "Invalid params"}
+  end
+  give {
+    ok: yes,
+    state: {
+      initialized: v49_state.initialized,
+      shutdown: v49_state.shutdown,
+      exited: v49_state.exited,
+      documents: rb_change_document(v49_state.documents, v49_uri.value, v49_ver.value, v49_text)
+    },
+    message: ""
+  }
+end
+to rb_handle_message(v50_state, v50_msg)
+  // Once exited, the server ignores every subsequent message without response.
+  if v50_state.exited then
+    give {state: v50_state, response: nothing}
+  end
+  if v50_msg is nothing then
+    give {state: v50_state, response: rb_json_error(nothing, -32600, "Invalid Request")}
+  end
+  let v50_is_obj = yes
+  try
+    if v50_msg.kind is not "object" then
+      set v50_is_obj to no
+    end
+  catch
+    set v50_is_obj to no
+  end
+  if not v50_is_obj then
+    give {state: v50_state, response: rb_json_error(nothing, -32600, "Invalid Request")}
+  end
+  let v50_fields = v50_msg.fs
+  let v50_id_opt = rb_field(v50_fields, "id")
+  let v50_is_notification = v50_id_opt is nothing
+  let v50_id_valid = yes
+  if not v50_is_notification then
+    if v50_id_opt.kind is not "string" and v50_id_opt.kind is not "number" and v50_id_opt.kind is not "null" then
+      set v50_id_valid to no
+    else
+      if v50_id_opt.kind is "number" then
+        if not (v50_id_opt.n is floor(v50_id_opt.n)) then
+          set v50_id_valid to no
+        end
+      end
+    end
+  end
+  let v50_reply_id = nothing
+  if v50_id_valid then
+    set v50_reply_id to v50_id_opt
+  end
+  let v50_jsonrpc = rb_field(v50_fields, "jsonrpc")
+  if v50_jsonrpc is nothing then
+    give {state: v50_state, response: rb_json_error(v50_reply_id, -32600, "Invalid Request")}
+  end
+  if v50_jsonrpc.kind is not "string" then
+    give {state: v50_state, response: rb_json_error(v50_reply_id, -32600, "Invalid Request")}
+  end
+  if v50_jsonrpc.s is not "2.0" then
+    give {state: v50_state, response: rb_json_error(v50_reply_id, -32600, "Invalid Request")}
+  end
+  if not v50_id_valid then
+    give {state: v50_state, response: rb_json_error(nothing, -32600, "Invalid Request")}
+  end
+  let v50_method_v = rb_field(v50_fields, "method")
+  if v50_method_v is nothing then
+    give {state: v50_state, response: rb_json_error(v50_reply_id, -32600, "Invalid Request")}
+  end
+  if v50_method_v.kind is not "string" then
+    give {state: v50_state, response: rb_json_error(v50_reply_id, -32600, "Invalid Request")}
+  end
+  if length of v50_method_v.s is 0 then
+    give {state: v50_state, response: rb_json_error(v50_reply_id, -32600, "Invalid Request")}
+  end
+  let v50_method = v50_method_v.s
+  let v50_params = rb_field(v50_fields, "params")
+  // `exit` is a notification and terminates even after shutdown or before initialize.
+  // Handle before generic params-type rejection so malformed params do not prevent exit.
+  if v50_method is "exit" then
+    if v50_is_notification then
+      give {
+        state: {
+          initialized: v50_state.initialized,
+          shutdown: v50_state.shutdown,
+          exited: yes,
+          documents: v50_state.documents
+        },
+        response: nothing
+      }
+    end
+    // exit as request: still validate params type for a proper error if present.
+    if v50_params is not nothing then
+      if v50_params.kind is not "object" and v50_params.kind is not "array" then
+        give {state: v50_state, response: rb_json_error(v50_reply_id, -32602, "Invalid params")}
+      end
+    end
+    give {state: v50_state, response: rb_json_error(v50_reply_id, -32600, "Invalid Request")}
+  end
+  if v50_params is not nothing then
+    let v50_params_ok = yes
+    if v50_params.kind is not "object" and v50_params.kind is not "array" then
+      set v50_params_ok to no
+    end
+    if not v50_params_ok then
+      if v50_is_notification then
+        give {state: v50_state, response: nothing}
+      end
+      give {state: v50_state, response: rb_json_error(v50_reply_id, -32602, "Invalid params")}
+    end
+  end
+  if v50_state.exited then
+    give {state: v50_state, response: nothing}
+  end
+  if v50_state.shutdown then
+    if v50_is_notification then
+      give {state: v50_state, response: nothing}
+    end
+    give {state: v50_state, response: rb_json_error(v50_reply_id, -32600, "Invalid Request: server is shut down")}
+  end
+  if v50_method is "initialize" then
+    if v50_state.initialized then
+      if v50_is_notification then
+        give {state: v50_state, response: nothing}
+      end
+      give {state: v50_state, response: rb_json_error(v50_reply_id, -32600, "Invalid Request: already initialized")}
+    end
+    // initialize is a request per LSP; a notification neither responds nor mutates state.
+    if v50_is_notification then
+      give {state: v50_state, response: nothing}
+    end
+    if v50_params is not nothing then
+      if v50_params.kind is not "object" then
+        give {state: v50_state, response: rb_json_error(v50_reply_id, -32602, "Invalid params")}
+      end
+    end
+    let v50_next = {initialized: yes, shutdown: no, exited: no, documents: v50_state.documents}
+    give {state: v50_next, response: rb_json_response(v50_reply_id, rb_initialize_result())}
+  end
+  if not v50_state.initialized then
+    if v50_is_notification then
+      give {state: v50_state, response: nothing}
+    end
+    give {state: v50_state, response: rb_json_error(v50_reply_id, -32002, "Server not initialized")}
+  end
+  if v50_method is "initialized" then
+    if v50_is_notification then
+      give {state: v50_state, response: nothing}
+    end
+    give {state: v50_state, response: rb_json_error(v50_reply_id, -32600, "Invalid Request: notification-only method")}
+  end
+  if v50_method is "shutdown" then
+    if v50_is_notification then
+      give {state: v50_state, response: nothing}
+    end
+    if v50_params is not nothing then
+      if v50_params.kind is not "object" then
+        give {state: v50_state, response: rb_json_error(v50_reply_id, -32602, "Invalid params")}
+      end
+    end
+    let v50_next = {initialized: v50_state.initialized, shutdown: yes, exited: v50_state.exited, documents: v50_state.documents}
+    give {state: v50_next, response: rb_json_response(v50_reply_id, rb_jnull())}
+  end
+  if v50_method is "textDocument/didOpen" then
+    let v50_open = rb_open_document(v50_state, v50_params)
+    if not v50_open.ok then
+      if v50_is_notification then
+        give {state: v50_state, response: nothing}
+      end
+      give {state: v50_state, response: rb_json_error(v50_reply_id, -32602, "Invalid params")}
+    end
+    if not v50_is_notification then
+      give {state: v50_state, response: rb_json_error(v50_reply_id, -32600, "Invalid Request: notification-only method")}
+    end
+    give {state: v50_open.state, response: nothing}
+  end
+  if v50_method is "textDocument/didChange" then
+    let v50_change = rb_change_document_message(v50_state, v50_params)
+    if not v50_change.ok then
+      if v50_is_notification then
+        give {state: v50_state, response: nothing}
+      end
+      give {state: v50_state, response: rb_json_error(v50_reply_id, -32602, "Invalid params")}
+    end
+    if not v50_is_notification then
+      give {state: v50_state, response: rb_json_error(v50_reply_id, -32600, "Invalid Request: notification-only method")}
+    end
+    give {state: v50_change.state, response: nothing}
+  end
+  if v50_is_notification then
+    give {state: v50_state, response: nothing}
+  end
+  give {state: v50_state, response: rb_json_error(v50_reply_id, -32601, "Method not found")}
+end
+to rb_serve_raw(v51_state, v51_raw)
+  if v51_state.exited then
+    give {state: v51_state, response: nothing}
+  end
+  if not is_text(v51_raw) then
+    give {state: v51_state, response: rb_json_error(nothing, -32700, "Parse error")}
+  end
+  let v51_msg = rb_json_parse(v51_raw)
+  if v51_msg is nothing then
+    give {state: v51_state, response: rb_json_error(nothing, -32700, "Parse error")}
+  end
+  if v51_msg.kind is "array" then
+    if length of v51_msg.xs is 0 then
+      give {state: v51_state, response: rb_json_error(nothing, -32600, "Invalid Request")}
+    end
+    if length of v51_msg.xs > 1024 then
+      give {state: v51_state, response: rb_json_error(nothing, -32600, "Invalid Request")}
+    end
+    let v51_state_cur = v51_state
+    let v51_responses = []
+    let v51_i = 0
+    while v51_i < length of v51_msg.xs
+      let v51_one = rb_handle_message(v51_state_cur, v51_msg.xs[v51_i])
+      set v51_state_cur to v51_one.state
+      if v51_one.response is not nothing then
+        append("v51_responses", v51_one.response)
+      end
+      set v51_i to v51_i + 1
+    end
+    if length of v51_responses is 0 then
+      give {state: v51_state_cur, response: nothing}
+    end
+    let v51_batch = "["
+    let v51_j = 0
+    while v51_j < length of v51_responses
+      if v51_j > 0 then
+        set v51_batch to v51_batch + ","
+      end
+      set v51_batch to v51_batch + v51_responses[v51_j]
+      set v51_j to v51_j + 1
+    end
+    set v51_batch to v51_batch + "]"
+    give {state: v51_state_cur, response: v51_batch}
+  end
+  let v51_one = rb_handle_message(v51_state, v51_msg)
+  give {state: v51_one.state, response: v51_one.response}
+end
+to rb_find_sub(v52_s, v52_needle, v52_start)
+  let v52_i = v52_start
+  let v52_limit = (length of v52_s) - (length of v52_needle)
+  let v52_found = -1
+  let v52_done = no
+  while not v52_done and v52_i <= v52_limit
+    if text.slice(v52_s, v52_i, length of v52_needle) is v52_needle then
+      set v52_found to v52_i
+      set v52_done to yes
+    else
+      set v52_i to v52_i + 1
+    end
+  end
+  give v52_found
+end
+to rb_trim(v53_s)
+  let v53_start = 0
+  let v53_finish = length of v53_s
+  while v53_start < v53_finish
+    if not rb_is_ws(text.slice(v53_s, v53_start, 1)) then
+      break
+    end
+    set v53_start to v53_start + 1
+  end
+  while v53_finish > v53_start
+    if not rb_is_ws(text.slice(v53_s, v53_finish - 1, 1)) then
+      break
+    end
+    set v53_finish to v53_finish - 1
+  end
+  give text.slice(v53_s, v53_start, v53_finish - v53_start)
+end
+to rb_encode_frame(v54_payload)
+  let v54_len = length of bytes_from_text(v54_payload)
+  give "Content-Length: " + to_text(v54_len) + "\r\n\r\n" + v54_payload
+end
+to rb_is_header_name_char(v55_ch)
+  let v55_allowed = "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789-"
+  let v55_i = 0
+  while v55_i < length of v55_allowed
+    if text.slice(v55_allowed, v55_i, 1) is v55_ch then
+      give yes
+    end
+    set v55_i to v55_i + 1
+  end
+  give no
+end
+to rb_header_name_ok(v56_name)
+  if length of v56_name is 0 then
+    give no
+  end
+  let v56_i = 0
+  while v56_i < length of v56_name
+    if not rb_is_header_name_char(text.slice(v56_name, v56_i, 1)) then
+      give no
+    end
+    set v56_i to v56_i + 1
+  end
+  give yes
+end
+to rb_parse_content_length(v57_value)
+  if length of v57_value is 0 then
+    give {ok: no, value: 0}
+  end
+  if length of v57_value > 1 and text.slice(v57_value, 0, 1) is "0" then
+    give {ok: no, value: 0}
+  end
+  let v57_total = 0
+  let v57_i = 0
+  while v57_i < length of v57_value
+    let v57_ch = text.slice(v57_value, v57_i, 1)
+    if not rb_is_digit(v57_ch) then
+      give {ok: no, value: 0}
+    end
+    set v57_total to v57_total * 10 + to_number(v57_ch)
+    if v57_total > 1048576 then
+      give {ok: no, value: 0}
+    end
+    set v57_i to v57_i + 1
+  end
+  give {ok: yes, value: v57_total}
+end
+to rb_validate_header_block(v58_header)
+  if length of bytes_from_text(v58_header) > 8192 then
+    give {ok: no, value: 0}
+  end
+  let v58_n = length of v58_header
+  let v58_i = 0
+  while v58_i < v58_n
+    let v58_ch = text.slice(v58_header, v58_i, 1)
+    if v58_ch is "\r" then
+      if rb_char_at(v58_header, v58_i + 1) is not "\n" then
+        give {ok: no, value: 0}
+      end
+      set v58_i to v58_i + 2
+    else
+      if v58_ch is "\n" then
+        give {ok: no, value: 0}
+      else
+        let v58_b = bytes_from_text(v58_ch)
+        if length of v58_b is not 1 then
+          give {ok: no, value: 0}
+        end
+        if v58_b[0] < 32 or v58_b[0] is 127 then
+          give {ok: no, value: 0}
+        end
+        set v58_i to v58_i + 1
+      end
+    end
+  end
+  let v58_found = no
+  let v58_len = 0
+  let v58_pos = 0
+  let v58_done = no
+  while not v58_done
+    let v58_sep = rb_find_sub(v58_header, "\r\n", v58_pos)
+    let v58_line = ""
+    if v58_sep < 0 then
+      set v58_line to text.slice(v58_header, v58_pos, v58_n - v58_pos)
+      set v58_done to yes
+    else
+      set v58_line to text.slice(v58_header, v58_pos, v58_sep - v58_pos)
+      set v58_pos to v58_sep + 2
+    end
+    if length of v58_line is 0 then
+      give {ok: no, value: 0}
+    end
+    let v58_colon = rb_find_sub(v58_line, ":", 0)
+    if v58_colon <= 0 then
+      give {ok: no, value: 0}
+    end
+    let v58_name = text.slice(v58_line, 0, v58_colon)
+    let v58_raw_value = text.slice(v58_line, v58_colon + 1, (length of v58_line) - v58_colon - 1)
+    let v58_value = v58_raw_value
+    if length of v58_raw_value > 0 then
+      if text.slice(v58_raw_value, 0, 1) is " " then
+        set v58_value to text.slice(v58_raw_value, 1, (length of v58_raw_value) - 1)
+      end
+    end
+    if not rb_header_name_ok(v58_name) then
+      give {ok: no, value: 0}
+    end
+    if length of v58_value is 0 then
+      give {ok: no, value: 0}
+    end
+    let v58_first = text.slice(v58_value, 0, 1)
+    let v58_last = text.slice(v58_value, (length of v58_value) - 1, 1)
+    if v58_first is " " or v58_first is "\t" or v58_last is " " or v58_last is "\t" then
+      give {ok: no, value: 0}
+    end
+    if rb_ascii_lower(v58_name) is "content-length" then
+      if v58_found then
+        give {ok: no, value: 0}
+      end
+      let v58_cl = rb_parse_content_length(v58_value)
+      if not v58_cl.ok then
+        give {ok: no, value: 0}
+      end
+      set v58_found to yes
+      set v58_len to v58_cl.value
+    end
+  end
+  if not v58_found then
+    give {ok: no, value: 0}
+  end
+  give {ok: yes, value: v58_len}
+end
+to rb_parse_frame_at(v59_frame, v59_start)
+  if not is_text(v59_frame) then
+    give {ok: no, payload: "", next: -1}
+  end
+  let v59_n = length of v59_frame
+  if v59_start < 0 or v59_start >= v59_n then
+    give {ok: no, payload: "", next: -1}
+  end
+  let v59_sep = rb_find_sub(v59_frame, "\r\n\r\n", v59_start)
+  if v59_sep < 0 then
+    give {ok: no, payload: "", next: -1}
+  end
+  let v59_header = text.slice(v59_frame, v59_start, v59_sep - v59_start)
+  let v59_hdr = rb_validate_header_block(v59_header)
+  if not v59_hdr.ok then
+    give {ok: no, payload: "", next: -1}
+  end
+  let v59_expected = v59_hdr.value
+  let v59_body_start = v59_sep + 4
+  let v59_i = v59_body_start
+  let v59_remaining = v59_expected
+  while v59_remaining > 0 and v59_i < v59_n
+    let v59_ch = text.slice(v59_frame, v59_i, 1)
+    let v59_blen = length of bytes_from_text(v59_ch)
+    if v59_blen > v59_remaining then
+      give {ok: no, payload: "", next: -1}
+    end
+    set v59_remaining to v59_remaining - v59_blen
+    set v59_i to v59_i + 1
+  end
+  if v59_remaining is not 0 then
+    give {ok: no, payload: "", next: -1}
+  end
+  let v59_payload = text.slice(v59_frame, v59_body_start, v59_i - v59_body_start)
+  if length of bytes_from_text(v59_payload) is not v59_expected then
+    give {ok: no, payload: "", next: -1}
+  end
+  give {ok: yes, payload: v59_payload, next: v59_i}
+end
+to rb_decode_frame(v60_frame)
+  if not is_text(v60_frame) then
+    give nothing
+  end
+  if length of bytes_from_text(v60_frame) > 16777216 then
+    give nothing
+  end
+  let v60_r = rb_parse_frame_at(v60_frame, 0)
+  if not v60_r.ok then
+    give nothing
+  end
+  if v60_r.next is not length of v60_frame then
+    give nothing
+  end
+  give v60_r.payload
+end
+to rb_decode_frames(v61_raw)
+  if not is_text(v61_raw) then
+    give nothing
+  end
+  if length of v61_raw is 0 then
+    give nothing
+  end
+  if length of bytes_from_text(v61_raw) > 16777216 then
+    give nothing
+  end
+  let v61_n = length of v61_raw
+  let v61_i = 0
+  let v61_out = []
+  while v61_i < v61_n
+    if length of v61_out >= 1024 then
+      give nothing
+    end
+    let v61_r = rb_parse_frame_at(v61_raw, v61_i)
+    if not v61_r.ok then
+      give nothing
+    end
+    append("v61_out", v61_r.payload)
+    set v61_i to v61_r.next
+  end
+  give v61_out
+end
+to rb_serve_framed(v62_state, v62_frame)
+  let v62_payloads = rb_decode_frames(v62_frame)
+  if v62_payloads is nothing then
+    give {state: v62_state, response: nothing}
+  end
+  let v62_state_cur = v62_state
+  let v62_out = ""
+  let v62_any = no
+  let v62_i = 0
+  while v62_i < length of v62_payloads
+    let v62_one = rb_serve_raw(v62_state_cur, v62_payloads[v62_i])
+    set v62_state_cur to v62_one.state
+    if v62_one.response is not nothing then
+      set v62_out to v62_out + rb_encode_frame(v62_one.response)
+      set v62_any to yes
+    end
+    set v62_i to v62_i + 1
+  end
+  if not v62_any then
+    give {state: v62_state_cur, response: nothing}
+  end
+  give {state: v62_state_cur, response: v62_out}
+end
+to new_state()
+  give rb_new_state()
+end
+to json_parse(v63_text)
+  give rb_json_parse(v63_text)
+end
+to json_encode(v64_value)
+  give rb_json_encode(v64_value)
+end
+to encode_frame(v65_payload)
+  give rb_encode_frame(v65_payload)
+end
+to decode_frame(v66_frame)
+  give rb_decode_frame(v66_frame)
+end
+to decode_frames(v67_raw)
+  give rb_decode_frames(v67_raw)
+end
+to handle_message(v68_state, v68_message)
+  give rb_handle_message(v68_state, v68_message)
+end
+to handle_json(v69_state, v69_json_text)
+  give rb_serve_raw(v69_state, v69_json_text)
+end
+to handle_frame(v70_state, v70_frame)
+  give rb_serve_framed(v70_state, v70_frame)
+end
+to handle_stream(v71_state, v71_raw)
+  give rb_serve_framed(v71_state, v71_raw)
+end
+to lookup_document(v72_state, v72_uri)
+  give rb_doc_by_uri(v72_state.documents, v72_uri)
+end

@@ -1,0 +1,61 @@
+ROUND=1
+[BLOCKER] JSON string/number corruption and non-finite encoding:
+- All `\uXXXX` above ASCII are replaced with `?`, surrogate pairs are broken (`modules/rb_lsp.rbl:64-73`, `:107-114`); `\b`/`\f` also become `?` (`:99-105`).
+- Serializer does not escape control chars `U+0000..U+001F` (`modules/rb_lsp.rbl:297-323`), producing invalid JSON.
+- Naive number parsing accepts `-`, `+1`, `1.2.3`, multiple exponents (`modules/rb_lsp.rbl:42-44`, `:132-143`); host `to_number` failure/overflow/precision loss >2^53 corrupts IDs. `NaN`/`Infinity` would serialize as invalid JSON (`modules/rb_lsp.rbl:345-346`).
+
+[BLOCKER] Content-Length framing uses character length, not UTF-8 byte length, and drops pipelined frames:
+- `encode_frame` uses `length of payload` instead of UTF-8 bytes (`modules/rb_lsp.rbl:672-673`); `decode_frame` slices by character count and checks character counts (`modules/rb_lsp.rbl:686-694`). Any non-ASCII payload causes framing desync.
+- Header validation is absent: arbitrary header names, case-sensitivity, nonnumeric/negative/missing values, duplicate headers (`modules/rb_lsp.rbl:680-686`).
+- Extra trailing bytes/pipelined frames are silently discarded (`modules/rb_lsp.rbl:687-695`), and malformed frames return `nothing` silently (`:697-707`).
+
+[BLOCKER] Unbounded DoS: no max message/frame/document size, nesting depth, or document count limits (`modules/rb_lsp.rbl:672-695`, `:517-562`); stack-copying `rb_take` on every push/pop makes deep JSON and encoding large arrays/objects quadratic (`modules/rb_lsp.rbl:144-152`, `:153-198`, `:209-295`, `:325-386`). Untrusted frames can hang/crash the server.
+
+[MAJOR] LSP lifecycle/isolation flaws:
+- After `shutdown`, notifications including `exit` are swallowed before `exit` handling (`modules/rb_lsp.rbl:569-573` vs `:609-612`), so `exited` never becomes yes.
+- `exited` is never checked anywhere; requests continue to be processed after `exit` (`modules/rb_lsp.rbl:445`, `:563-633`).
+- `shutdown` as a notification mutates state (`modules/rb_lsp.rbl:601-605`).
+- `didOpen`/`didChange` sent as requests return success instead of being notification-only (`modules/rb_lsp.rbl:614-628`).
+
+[MAJOR] Invalid JSON-RPC/params silently accepted:
+- No validation of `jsonrpc`, message object shape, batch arrays, request `id` scalar type, or method presence (`modules/rb_lsp.rbl:563-567`, `:630-633`). Missing method becomes `-32601`; malformed batch is silent.
+- Accessors default wrong types to `""`/`0`/`[]` (`modules/rb_lsp.rbl:388-443`), so missing/wrong-typed fields silently mutate state rather than returning `-32602 Invalid params`.
+
+[MAJOR] Document-state edge cases:
+- `didOpen` accepts missing/empty URI/text/languageId and overwrites existing docs regardless of version, including downgrades (`modules/rb_lsp.rbl:517-531`, `:461-476`).
+- `didChange` treats missing `text` as empty text, wipes the document on malformed change entries, accepts non-monotonic versions, ignores range semantics, and silently drops unknown URIs (`modules/rb_lsp.rbl:533-562`).
+
+[MAJOR] Tests are happy-path and codify several bugs rather than rejecting them:
+- No malformed JSON, parse-error, invalid JSON-RPC, batch, malformed-params, numeric overflow/NaN, surrogate/control escape, deep-nesting, oversized-frame, `exit`, stale-version, or unicode framing tests (`tests/rb_lsp_test.rbl:126-163`).
+- Frame tests only use ASCII and accept whitespace; no header validation, pipelining, or byte-length cases (`tests/rb_lsp_test.rbl:139-146`).
+- Test explicitly expects non-spec `initialize` notification behavior (`tests/rb_lsp_test.rbl:22-24`) and never tests `exit`/server termination (`tests/rb_lsp_test.rbl:101-124`).
+
+NEEDS_MORE_SLICES: Replace permissive parser/framing with strict grammar-validated, byte-correct JSON/JSON-RPC, bounded resource limits/depth, strict lifecycle (`exit`/shutdown), validated params/document versioning, and adversarial/fuzz/unicode/DoS test coverage.
+timestamp=2026-12-25T18:03:11.463Z level=INFO run=c1e39b06 message="Sent HTTP response" http.span=46394 role=server http.method=GET http.url=/api/event http.status=200
+timestamp=2026-12-25T18:03:11.471Z level=INFO run=c1e39b06 message="shutdown started" signal=SIGTERM role=cli
+timestamp=2026-12-25T18:03:11.471Z level=INFO run=c1e39b06 message="watcher stopped" path=/home/runner/work/ops/ops/target-repo/.git/HEAD type=file http.span=46511 role=server
+timestamp=2026-12-25T18:03:11.474Z level=INFO run=c1e39b06 message="watcher stopped" path=/home/runner/.config/opencode/skill type=file role=server
+timestamp=2026-12-25T18:03:11.474Z level=INFO run=c1e39b06 message="watcher stopped" path=/home/runner/.config/opencode/skills type=file role=server
+timestamp=2026-12-25T18:03:11.474Z level=INFO run=c1e39b06 message="watcher stopped" path=/home/runner/.opencode/skill type=file role=server
+timestamp=2026-12-25T18:03:11.474Z level=INFO run=c1e39b06 message="watcher stopped" path=/home/runner/.opencode/skills type=file role=server
+timestamp=2026-12-25T18:03:11.477Z level=INFO run=c1e39b06 message="watcher stopped" path=/home/runner/CLAUDE.md type=file role=server
+timestamp=2026-12-25T18:03:11.477Z level=INFO run=c1e39b06 message="watcher stopped" path=/home/runner/AGENTS.md type=file role=server
+timestamp=2026-12-25T18:03:11.477Z level=INFO run=c1e39b06 message="watcher stopped" path=/home/runner/work/CLAUDE.md type=file role=server
+timestamp=2026-12-25T18:03:11.477Z level=INFO run=c1e39b06 message="watcher stopped" path=/home/runner/work/AGENTS.md type=file role=server
+timestamp=2026-12-25T18:03:11.477Z level=INFO run=c1e39b06 message="watcher stopped" path=/home/runner/work/ops/CLAUDE.md type=file role=server
+timestamp=2026-12-25T18:03:11.478Z level=INFO run=c1e39b06 message="watcher stopped" path=/home/runner/work/ops/AGENTS.md type=file role=server
+timestamp=2026-12-25T18:03:11.478Z level=INFO run=c1e39b06 message="watcher stopped" path=/home/runner/work/ops/ops/CLAUDE.md type=file role=server
+timestamp=2026-12-25T18:03:11.478Z level=INFO run=c1e39b06 message="watcher stopped" path=/home/runner/work/ops/ops/AGENTS.md type=file role=server
+timestamp=2026-12-25T18:03:11.478Z level=INFO run=c1e39b06 message="watcher stopped" path=/home/runner/work/ops/ops/target-repo/CLAUDE.md type=file role=server
+timestamp=2026-12-25T18:03:11.478Z level=INFO run=c1e39b06 message="watcher stopped" path=/home/runner/work/ops/ops/target-repo/AGENTS.md type=file role=server
+timestamp=2026-12-25T18:03:11.478Z level=INFO run=c1e39b06 message="watcher stopped" path=/home/runner/.config/opencode/AGENTS.md type=file role=server
+timestamp=2026-12-25T18:03:11.490Z level=INFO run=c1e39b06 message="watcher stopped" path=/etc type=entries http.span=46530 role=server
+timestamp=2026-12-25T18:03:11.490Z level=INFO run=c1e39b06 message="watcher stopped" path=/ type=entries http.span=46530 role=server
+timestamp=2026-12-25T18:03:11.490Z level=INFO run=c1e39b06 message="watcher stopped" path=/home type=entries http.span=46530 role=server
+timestamp=2026-12-25T18:03:11.490Z level=INFO run=c1e39b06 message="watcher stopped" path=/home/runner type=entries http.span=46530 role=server
+timestamp=2026-12-25T18:03:11.490Z level=INFO run=c1e39b06 message="watcher stopped" path=/home/runner/work type=entries http.span=46530 role=server
+timestamp=2026-12-25T18:03:11.490Z level=INFO run=c1e39b06 message="watcher stopped" path=/home/runner/work/ops type=entries http.span=46530 role=server
+timestamp=2026-12-25T18:03:11.491Z level=INFO run=c1e39b06 message="watcher stopped" path=/home/runner/work/ops/ops type=entries http.span=46531 role=server
+timestamp=2026-12-25T18:03:11.491Z level=INFO run=c1e39b06 message="watcher stopped" path=/home/runner/work/ops/ops/target-repo type=entries http.span=46531 role=server
+timestamp=2026-12-25T18:03:11.491Z level=INFO run=c1e39b06 message="watcher stopped" path=/home/runner/.config/opencode type=directory http.span=46531 role=server
+timestamp=2026-12-25T18:03:11.491Z level=INFO run=c1e39b06 message="watcher stopped" path=/home/runner/.opencode type=directory http.span=46531 role=server

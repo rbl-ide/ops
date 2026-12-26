@@ -1,0 +1,204 @@
+// rb-lsp — executable mirror of lean/rb-lsp.lean
+//
+// This file translates the Lean lifecycle model (ServerState, Document,
+// lookupDoc, upsertDoc, changeDoc, handle) and checks each Lean theorem as an
+// executable Redblue assertion, then cross-checks the concrete LSP module.
+
+import rb_lsp as Lsp
+
+to th_lookup_doc(uri, docs)
+  let thl_i = 0
+  let thl_found = nothing
+  while thl_i < length of docs
+    let thl_doc = docs[thl_i]
+    if thl_doc.uri is uri then
+      set thl_found to thl_doc
+      break
+    end
+    set thl_i to thl_i + 1
+  end
+  give thl_found
+end
+
+to th_upsert_doc(doc, docs)
+  let thu_out = []
+  let thu_found = no
+  let thu_i = 0
+  while thu_i < length of docs
+    let thu_old = docs[thu_i]
+    if thu_old.uri is doc.uri then
+      set thu_out to push(thu_out, doc)
+      set thu_found to yes
+    else
+      set thu_out to push(thu_out, thu_old)
+    end
+    set thu_i to thu_i + 1
+  end
+  if not thu_found then
+    set thu_out to push(thu_out, doc)
+  end
+  give thu_out
+end
+
+to th_change_doc(uri, version, text, docs)
+  let thc_out = []
+  let thc_i = 0
+  while thc_i < length of docs
+    let thc_old = docs[thc_i]
+    if thc_old.uri is uri then
+      set thc_out to push(thc_out, {
+        uri: thc_old.uri,
+        language_id: thc_old.language_id,
+        version: version,
+        text: text
+      })
+    else
+      set thc_out to push(thc_out, thc_old)
+    end
+    set thc_i to thc_i + 1
+  end
+  give thc_out
+end
+
+to th_handle(server, kind, uri, version, text)
+  if server.state is "uninitialized" then
+    if kind is "initialize" then
+      give {state: "initialized", documents: server.documents}
+    end
+    give server
+  end
+  if server.state is "shutdown" then
+    give server
+  end
+  if kind is "shutdown" then
+    give {state: "shutdown", documents: server.documents}
+  end
+  if kind is "didOpen" then
+    let tho_doc = {uri: uri, language_id: "redblue", version: version, text: text}
+    give {state: "initialized", documents: th_upsert_doc(tho_doc, server.documents)}
+  end
+  if kind is "didChange" then
+    give {state: "initialized", documents: th_change_doc(uri, version, text, server.documents)}
+  end
+  give server
+end
+
+to verify_lean_theorems()
+  let th_doc_a = {uri: "file:///a.rbl", language_id: "redblue", version: 1, text: "let a = 1"}
+  let th_doc_b = {uri: "file:///b.rbl", language_id: "redblue", version: 1, text: "let b = 1"}
+  let th_empty = {state: "uninitialized", documents: []}
+  let th_preloaded = {state: "uninitialized", documents: [th_doc_a]}
+  let th_initialized = {state: "initialized", documents: [th_doc_a, th_doc_b]}
+  let th_shutdown = {state: "shutdown", documents: [th_doc_a]}
+
+  // initialize_sets_state
+  let th_init = th_handle(th_empty, "initialize", "", 0, "")
+  expect th_init.state to be "initialized"
+
+  // initialize_preserves_documents
+  let th_init_keep = th_handle(th_preloaded, "initialize", "", 0, "")
+  expect th_init_keep.state to be "initialized"
+  expect length of th_init_keep.documents to be 1
+  expect (th_lookup_doc("file:///a.rbl", th_init_keep.documents)).version to be 1
+
+  // initialize_already_initialized
+  let th_again = th_handle(th_initialized, "initialize", "", 0, "")
+  expect th_again.state to be "initialized"
+  expect length of th_again.documents to be 2
+  expect (th_lookup_doc("file:///b.rbl", th_again.documents)).text to be "let b = 1"
+
+  // shutdown_sets_state and shutdown_preserves_documents
+  let th_down = th_handle(th_initialized, "shutdown", "", 0, "")
+  expect th_down.state to be "shutdown"
+  expect length of th_down.documents to be 2
+  expect (th_lookup_doc("file:///a.rbl", th_down.documents)).version to be 1
+
+  // didOpen_requires_initialized (both non-initialized states)
+  let th_open_uninit = th_handle(th_empty, "didOpen", "file:///new.rbl", 1, "x")
+  expect th_open_uninit.state to be "uninitialized"
+  expect length of th_open_uninit.documents to be 0
+  let th_open_closed = th_handle(th_shutdown, "didOpen", "file:///new.rbl", 1, "x")
+  expect th_open_closed.state to be "shutdown"
+  expect length of th_open_closed.documents to be 1
+
+  // lookup_upsert_same
+  let th_new_doc = {uri: "file:///new.rbl", language_id: "redblue", version: 4, text: "opened"}
+  let th_upserted = th_upsert_doc(th_new_doc, [th_doc_a])
+  expect length of th_upserted to be 2
+  let th_found_new = th_lookup_doc("file:///new.rbl", th_upserted)
+  expect th_found_new.version to be 4
+  expect th_found_new.text to be "opened"
+  let th_replaced = th_upsert_doc(th_new_doc, [th_new_doc, th_doc_b])
+  expect length of th_replaced to be 2
+  expect (th_lookup_doc("file:///new.rbl", th_replaced)).version to be 4
+
+  // didOpen_sets_document
+  let th_open = th_handle(th_initialized, "didOpen", "file:///c.rbl", 7, "let c = 3")
+  expect th_open.state to be "initialized"
+  let th_open_doc = th_lookup_doc("file:///c.rbl", th_open.documents)
+  expect th_open_doc.version to be 7
+  expect th_open_doc.text to be "let c = 3"
+  expect th_open_doc.uri to be "file:///c.rbl"
+
+  // didChange_requires_initialized (both non-initialized states)
+  let th_change_uninit = th_handle(th_empty, "didChange", "file:///a.rbl", 2, "changed")
+  expect th_change_uninit.state to be "uninitialized"
+  expect length of th_change_uninit.documents to be 0
+  let th_change_closed = th_handle(th_shutdown, "didChange", "file:///a.rbl", 2, "changed")
+  expect th_change_closed.state to be "shutdown"
+  expect (th_lookup_doc("file:///a.rbl", th_change_closed.documents)).version to be 1
+
+  // lookup_change_same
+  let th_changed = th_change_doc("file:///a.rbl", 9, "let a = 9", [th_doc_a, th_doc_b])
+  let th_changed_a = th_lookup_doc("file:///a.rbl", th_changed)
+  let th_untouched_b = th_lookup_doc("file:///b.rbl", th_changed)
+  expect th_changed_a.version to be 9
+  expect th_changed_a.text to be "let a = 9"
+  expect th_changed_a.uri to be "file:///a.rbl"
+  expect th_untouched_b.text to be "let b = 1"
+  let th_missing = th_change_doc("file:///missing.rbl", 3, "x", [th_doc_a])
+  expect length of th_missing to be 1
+  expect th_lookup_doc("file:///missing.rbl", th_missing) to be nothing
+
+  // didChange_updates_existing_document
+  let th_live = th_handle(th_initialized, "didChange", "file:///a.rbl", 5, "let a = 5")
+  expect th_live.state to be "initialized"
+  let th_live_a = th_lookup_doc("file:///a.rbl", th_live.documents)
+  expect th_live_a.version to be 5
+  expect th_live_a.text to be "let a = 5"
+  expect th_live_a.uri to be "file:///a.rbl"
+  expect length of th_live.documents to be 2
+
+  // handle_from_shutdown and shutdown_is_absorbing
+  let th_abs_init = th_handle(th_down, "initialize", "", 0, "")
+  expect th_abs_init.state to be "shutdown"
+  let th_abs_open = th_handle(th_down, "didOpen", "file:///z.rbl", 1, "z")
+  expect th_abs_open.state to be "shutdown"
+  expect length of th_abs_open.documents to be 2
+  let th_abs_change = th_handle(th_down, "didChange", "file:///a.rbl", 3, "z")
+  expect th_abs_change.state to be "shutdown"
+  expect (th_lookup_doc("file:///a.rbl", th_abs_change.documents)).version to be 1
+  let th_abs_shutdown = th_handle(th_down, "shutdown", "", 0, "")
+  expect th_abs_shutdown.state to be "shutdown"
+
+  // Concrete module integration mirrors the Lean transition relation.
+  let th_mod = Lsp.new_state()
+  expect th_mod.initialized to be no
+  expect th_mod.shutdown to be no
+  let th_mod_init = Lsp.handle_json(th_mod, "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\",\"params\":{}}")
+  expect th_mod_init.state.initialized to be yes
+  let th_mod_open = Lsp.handle_json(th_mod_init.state, "{\"jsonrpc\":\"2.0\",\"method\":\"textDocument/didOpen\",\"params\":{\"textDocument\":{\"uri\":\"file:///t.rbl\",\"languageId\":\"redblue\",\"version\":1,\"text\":\"let t = 1\"}}}")
+  expect (Lsp.lookup_document(th_mod_open.state, "file:///t.rbl")).version to be 1
+  let th_mod_change = Lsp.handle_json(th_mod_open.state, "{\"jsonrpc\":\"2.0\",\"method\":\"textDocument/didChange\",\"params\":{\"textDocument\":{\"uri\":\"file:///t.rbl\",\"version\":2},\"contentChanges\":[{\"text\":\"let t = 2\"}]}}")
+  expect (Lsp.lookup_document(th_mod_change.state, "file:///t.rbl")).version to be 2
+  expect (Lsp.lookup_document(th_mod_change.state, "file:///t.rbl")).text to be "let t = 2"
+  let th_mod_down = Lsp.handle_json(th_mod_change.state, "{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"shutdown\"}")
+  expect th_mod_down.state.shutdown to be yes
+  expect th_mod_down.response to be "{\"jsonrpc\":\"2.0\",\"id\":2,\"result\":null}"
+  let th_mod_after = Lsp.handle_json(th_mod_down.state, "{\"jsonrpc\":\"2.0\",\"method\":\"textDocument/didChange\",\"params\":{\"textDocument\":{\"uri\":\"file:///t.rbl\",\"version\":3},\"contentChanges\":[{\"text\":\"ignored\"}]}}")
+  expect th_mod_after.state.shutdown to be yes
+  expect (Lsp.lookup_document(th_mod_after.state, "file:///t.rbl")).version to be 2
+
+  give yes
+end
+

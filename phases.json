@@ -3,18 +3,20 @@
   "target": "authorss81/rb-ide",
   "locked": false,
   "lock_reason": "Milestone 1.5 lock active. Initiated once rb-pkg manifest stabilizes and rb-apps ships first 3 dogfooding apps.",
-  "pending": 5,
+  "pending": 4,
   "completed": 0,
   "phases": [
     {
       "id": "ide-001",
       "component": "rb-lsp",
       "title": "LSP 3.17 JSON-RPC daemon: initialize, shutdown, textDocument/didOpen, didChange",
-      "status": "pending",
+      "status": "in_progress",
       "timeout_min": 120,
       "attempts": 0,
       "deferred_attempts": 717,
-      "reopened_count": 0
+      "reopened_count": 0,
+      "claimed_by": "worker-1",
+      "claimed_at": "2026-12-26T06:27:03Z"
     },
     {
       "id": "ide-002",

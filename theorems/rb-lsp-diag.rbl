@@ -1,0 +1,210 @@
+// Redblue translation of lean/rb-lsp-diag.lean invariants for ide-002.
+import rb_lsp_diag
+
+module rb_lsp_diag_theorems
+  // Lean theorem: remedyTip_nonempty.
+  // Every compiler error category / message resolves to a non-empty remedy tip.
+  to remedy_tip_nonempty(code, message)
+    set tip to rb_lsp_diag.remedy_for(code, message)
+    if tip == "" then
+      give no
+    end
+    give yes
+  end
+
+  // Lean theorem: underlineEnd_ge_start and underlineEnd_le_lineLength,
+  // lifted to LSP's UTF-16 code-unit positions and CRLF-normalized lines.
+  to underline_range_well_formed(error, source)
+    set d to rb_lsp_diag.to_diagnostic(error, source)
+    if d.range.start.line != d.range.finish.line then
+      give no
+    end
+    if d.range.start.character > d.range.finish.character then
+      give no
+    end
+    set lines to rb_lsp_diag.split_lines(source)
+    if length(lines) == 0 then
+      if d.range.start.line != 0 or d.range.finish.character != 0 then
+        give no
+      end
+      give yes
+    end
+    if d.range.start.line >= length(lines) then
+      give no
+    end
+    set line_text to rb_lsp_diag.line_at(lines, d.range.start.line)
+    if d.range.finish.character > rb_lsp_diag.utf16_length(line_text) then
+      give no
+    end
+    give yes
+  end
+
+  // Lean theorem: mkDiagnostic_wellFormed combined with required LSP metadata.
+  to diagnostic_well_formed(error, source)
+    if underline_range_well_formed(error, source) == no then
+      give no
+    end
+    set d to rb_lsp_diag.to_diagnostic(error, source)
+    if length(d.remedy) == 0 then
+      give no
+    end
+    if d.source != "redblue" then
+      give no
+    end
+    if d.severity < 1 or d.severity > 4 then
+      give no
+    end
+    give yes
+  end
+
+  // Check a diagnostic produced by the runtime wire/map paths (not just a raw error).
+  to diagnostic_record_well_formed(d, source)
+    if type_of(d) != "record" then
+      give no
+    end
+    if type_of(d.range) != "record" then
+      give no
+    end
+    if d.range.start.line != d.range.finish.line then
+      give no
+    end
+    if d.range.start.character > d.range.finish.character then
+      give no
+    end
+    set lines to rb_lsp_diag.split_lines(source)
+    if length(lines) == 0 then
+      if d.range.start.line != 0 or d.range.finish.character != 0 then
+        give no
+      end
+    else
+      if d.range.start.line < 0 or d.range.start.line >= length(lines) then
+        give no
+      end
+      set line_text to rb_lsp_diag.line_at(lines, d.range.start.line)
+      if d.range.finish.character > rb_lsp_diag.utf16_length(line_text) then
+        give no
+      end
+    end
+    if type_of(d.remedy) != "text" then
+      give no
+    end
+    if length(d.remedy) == 0 then
+      give no
+    end
+    if d.source != "redblue" then
+      give no
+    end
+    if d.severity < 1 or d.severity > 4 then
+      give no
+    end
+    if type_of(d.code) != "text" then
+      give no
+    end
+    if length(d.code) == 0 then
+      give no
+    end
+    if type_of(d.message) != "text" then
+      give no
+    end
+    give yes
+  end
+
+  // Connect a raw/normalized dynamic record to the same invariants as the Lean model.
+  to normalized_diagnostic_well_formed(raw, source)
+    set d to rb_lsp_diag.to_diagnostic(raw, source)
+    give diagnostic_record_well_formed(d, source)
+  end
+
+  // Wire-path theorem: parse raw JSON, map it, and verify every emitted record.
+  to json_diagnostic_well_formed(raw_json, source)
+    set diagnostics to rb_lsp_diag.diagnostics_from_json(raw_json, source)
+    for each d in diagnostics
+      if diagnostic_record_well_formed(d, source) == no then
+        give no
+      end
+    end
+    give yes
+  end
+
+  // Serialized LSP diagnostic uses "end" (internal records use "finish").
+  // Lift a parsed wire record back to the internal shape checked by the model.
+  to wire_diagnostic_well_formed(d, source)
+    if type_of(d) != "record" then
+      give no
+    end
+    if type_of(d.range) != "record" then
+      give no
+    end
+    set range_keys to keys(d.range)
+    set range_values to values(d.range)
+    set start_pos to nothing
+    set finish_pos to nothing
+    set key_index to 0
+    while key_index < length(range_keys)
+      if range_keys[key_index] == "start" then
+        set start_pos to range_values[key_index]
+      end
+      if range_keys[key_index] == "end" then
+        set finish_pos to range_values[key_index]
+      end
+      set key_index to key_index + 1
+    end
+    if type_of(start_pos) != "record" then
+      give no
+    end
+    if type_of(finish_pos) != "record" then
+      give no
+    end
+    set internal to {
+      range: { start: start_pos, finish: finish_pos },
+      severity: d.severity,
+      code: d.code,
+      source: d.source,
+      message: d.message,
+      remedy: d.remedy
+    }
+    if diagnostic_record_well_formed(internal, source) == no then
+      give no
+    end
+    if type_of(d.data) != "record" then
+      give no
+    end
+    if d.data.remedy != d.remedy then
+      give no
+    end
+    if text.contains(d.message, "remedy:") == no then
+      give no
+    end
+    give yes
+  end
+
+  // Full parsed publishDiagnostics notification invariant, including wire shape.
+  to publish_notification_well_formed(notification, source)
+    if type_of(notification) != "record" then
+      give no
+    end
+    if notification.jsonrpc != "2.0" then
+      give no
+    end
+    if notification.method != "textDocument/publishDiagnostics" then
+      give no
+    end
+    if type_of(notification.params) != "record" then
+      give no
+    end
+    if type_of(notification.params.uri) != "text" then
+      give no
+    end
+    if type_of(notification.params.diagnostics) != "list" then
+      give no
+    end
+    for each d in notification.params.diagnostics
+      if wire_diagnostic_well_formed(d, source) == no then
+        give no
+      end
+    end
+    give yes
+  end
+
+  export all
+end

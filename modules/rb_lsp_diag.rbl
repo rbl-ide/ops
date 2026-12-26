@@ -1,0 +1,1597 @@
+module rb_lsp_diag
+  // rb-lsp-diag (ide-002)
+  // Map Redblue compiler diagnostics to LSP 3.17 textDocument/publishDiagnostics
+  // ranges (exclusive end, UTF-16 code units), underline spans, and remedy tips.
+
+  to max_diagnostics()
+    give 10000
+  end
+
+  // Hard bound on total input records inspected (including invalid entries),
+  // so adversarial floods cannot make mapping loop over millions of junk rows.
+  to max_records_scanned()
+    give max_diagnostics() + 1024
+  end
+
+  to max_token_scan()
+    give 1024
+  end
+
+  to max_message_scan()
+    give 4096
+  end
+
+  to max_message_length()
+    give max_message_scan()
+  end
+
+  to max_hint_length()
+    give 1024
+  end
+
+  to max_code_length()
+    give 128
+  end
+
+  to max_uri_length()
+    give 8192
+  end
+
+  to max_json_input()
+    give 1048576
+  end
+
+  to max_json_depth()
+    give 64
+  end
+
+  // Bound a text field without trimming unbounded input first.
+  to bounded_text(value, limit)
+    if type_of(value) != "text" then
+      give ""
+    end
+    if length(value) <= limit then
+      give value
+    end
+    give text.slice(value, 0, limit)
+  end
+
+  to bounded_message(value)
+    give bounded_text(value, max_message_length())
+  end
+
+  to bounded_hint(value)
+    give bounded_text(value, max_hint_length())
+  end
+
+  to bounded_code(value)
+    give bounded_text(value, max_code_length())
+  end
+
+  // Normalize arbitrary URI values to a bounded JSON-safe text value.
+  to sanitize_uri(uri)
+    if type_of(uri) != "text" then
+      give ""
+    end
+    if length(uri) > max_uri_length() then
+      give text.slice(uri, 0, max_uri_length())
+    end
+    give uri
+  end
+
+  to max_of(a, b)
+    if a > b then
+      give a
+    end
+    give b
+  end
+
+  to clamp(value, low, high)
+    if value < low then
+      give low
+    end
+    if value > high then
+      give high
+    end
+    give value
+  end
+
+  to remedy_catalogue()
+    give [
+      { code: "RB001", tip: "Check the highlighted syntax and add the missing delimiter or 'end'." },
+      { code: "RB002", tip: "Declare the name or correct its spelling." },
+      { code: "RB003", tip: "Make both operands the same type." },
+      { code: "RB004", tip: "Close the string literal with a matching quote." },
+      { code: "RB005", tip: "Rename or remove the duplicate declaration." },
+      { code: "RB000", tip: "Review the highlighted range and apply the compiler's suggested fix." }
+    ]
+  end
+
+  // Word-boundary, case-insensitive matching prevents message substrings such as
+  // "append", "prototype", or "stringify" from being misclassified.
+  to is_word_character(ch)
+    if type_of(ch) != "text" then
+      give no
+    end
+    if length(ch) != 1 then
+      give no
+    end
+    if ch == "_" then
+      give yes
+    end
+    if text.contains("0123456789", ch) then
+      give yes
+    end
+    if text.contains("ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz", ch) then
+      give yes
+    end
+    give no
+  end
+
+  // Match a word inside an already-uppercased, prefix-bounded haystack.
+  // `original_length` preserves the truncation-boundary rule of contains_word.
+  // Split-based occurrence search keeps work proportional to matches rather
+  // than allocating a slice at every character position.
+  to contains_word_upper(hay, original_length, word)
+    if type_of(hay) != "text" then
+      give no
+    end
+    if type_of(word) != "text" then
+      give no
+    end
+    set word_length to length(word)
+    if word_length == 0 then
+      give no
+    end
+    if text.contains(hay, word) == no then
+      give no
+    end
+    set hay_length to length(hay)
+    if word_length > hay_length then
+      give no
+    end
+    set parts to text.split(hay, word)
+    set part_count to length(parts)
+    if part_count <= 1 then
+      give no
+    end
+    set position to 0
+    set part_index to 0
+    while part_index < part_count - 1
+      set gap to parts[part_index]
+      set position to position + length(gap)
+      set left_char to ""
+      if length(gap) > 0 then
+        set left_char to text.slice(gap, length(gap) - 1, 1)
+      else
+        if part_index > 0 then
+          set left_char to text.slice(word, word_length - 1, 1)
+        end
+      end
+      set left_ok to yes
+      if left_char != "" then
+        if is_word_character(left_char) == yes then
+          set left_ok to no
+        end
+      end
+      set after_index to position + word_length
+      set right_ok to yes
+      if after_index < hay_length then
+        set next_gap to parts[part_index + 1]
+        set right_char to text.slice(word, 0, 1)
+        if length(next_gap) > 0 then
+          set right_char to text.slice(next_gap, 0, 1)
+        end
+        if is_word_character(right_char) == yes then
+          set right_ok to no
+        end
+      else
+        if after_index < original_length then
+          set right_ok to no
+        end
+      end
+      if left_ok == yes and right_ok == yes then
+        give yes
+      end
+      set position to after_index
+      set part_index to part_index + 1
+    end
+    give no
+  end
+
+  to contains_word(haystack, needle)
+    if type_of(haystack) != "text" then
+      give no
+    end
+    if type_of(needle) != "text" then
+      give no
+    end
+    if length(needle) == 0 then
+      give no
+    end
+    set original_length to length(haystack)
+    set scan_length to original_length
+    if scan_length > max_message_scan() then
+      set scan_length to max_message_scan()
+    end
+    if length(needle) > scan_length then
+      give no
+    end
+    set hay to text.uppercase(text.slice(haystack, 0, scan_length))
+    set word to text.uppercase(needle)
+    give contains_word_upper(hay, original_length, word)
+  end
+
+  to message_has_any(message, tokens)
+    for each token in tokens
+      if contains_word(message, token) == yes then
+        give yes
+      end
+    end
+    give no
+  end
+
+  // Single uppercase prefix per message; native text.contains filters absent
+  // tokens before any per-character boundary scan.
+  to classify_message(message)
+    if type_of(message) != "text" then
+      give "RB000"
+    end
+    set original_length to length(message)
+    set scan_length to original_length
+    if scan_length > max_message_scan() then
+      set scan_length to max_message_scan()
+    end
+    set hay to text.uppercase(text.slice(message, 0, scan_length))
+    if text.contains(hay, "NEWLINE") == yes then
+      if contains_word_upper(hay, original_length, "NEWLINE") == yes then
+        give "RB001"
+      end
+    end
+    if text.contains(hay, "DELIMITER") == yes then
+      if contains_word_upper(hay, original_length, "DELIMITER") == yes then
+        give "RB001"
+      end
+    end
+    if text.contains(hay, "END") == yes then
+      if contains_word_upper(hay, original_length, "END") == yes then
+        give "RB001"
+      end
+    end
+    if text.contains(hay, "UNEXPECTED TOKEN") == yes then
+      if contains_word_upper(hay, original_length, "UNEXPECTED TOKEN") == yes then
+        give "RB001"
+      end
+    end
+    if text.contains(hay, "SYNTAX") == yes then
+      if contains_word_upper(hay, original_length, "SYNTAX") == yes then
+        give "RB001"
+      end
+    end
+    if text.contains(hay, "UNDEFINED") == yes then
+      if contains_word_upper(hay, original_length, "UNDEFINED") == yes then
+        give "RB002"
+      end
+    end
+    if text.contains(hay, "UNKNOWN") == yes then
+      if contains_word_upper(hay, original_length, "UNKNOWN") == yes then
+        give "RB002"
+      end
+    end
+    if text.contains(hay, "UNDECLARED") == yes then
+      if contains_word_upper(hay, original_length, "UNDECLARED") == yes then
+        give "RB002"
+      end
+    end
+    if text.contains(hay, "NOT DEFINED") == yes then
+      if contains_word_upper(hay, original_length, "NOT DEFINED") == yes then
+        give "RB002"
+      end
+    end
+    if text.contains(hay, "TYPE") == yes then
+      if contains_word_upper(hay, original_length, "TYPE") == yes then
+        give "RB003"
+      end
+    end
+    if text.contains(hay, "TYPES") == yes then
+      if contains_word_upper(hay, original_length, "TYPES") == yes then
+        give "RB003"
+      end
+    end
+    if text.contains(hay, "STRING") == yes then
+      if contains_word_upper(hay, original_length, "STRING") == yes then
+        give "RB004"
+      end
+    end
+    if text.contains(hay, "STRINGS") == yes then
+      if contains_word_upper(hay, original_length, "STRINGS") == yes then
+        give "RB004"
+      end
+    end
+    if text.contains(hay, "QUOTE") == yes then
+      if contains_word_upper(hay, original_length, "QUOTE") == yes then
+        give "RB004"
+      end
+    end
+    if text.contains(hay, "QUOTES") == yes then
+      if contains_word_upper(hay, original_length, "QUOTES") == yes then
+        give "RB004"
+      end
+    end
+    if text.contains(hay, "DUPLICATE") == yes then
+      if contains_word_upper(hay, original_length, "DUPLICATE") == yes then
+        give "RB005"
+      end
+    end
+    if text.contains(hay, "DUPLICATED") == yes then
+      if contains_word_upper(hay, original_length, "DUPLICATED") == yes then
+        give "RB005"
+      end
+    end
+    if text.contains(hay, "ALREADY") == yes then
+      if contains_word_upper(hay, original_length, "ALREADY") == yes then
+        give "RB005"
+      end
+    end
+    if text.contains(hay, "REDECLARATION") == yes then
+      if contains_word_upper(hay, original_length, "REDECLARATION") == yes then
+        give "RB005"
+      end
+    end
+    give "RB000"
+  end
+
+  to tip_for_code(code)
+    if code == "RB001" then
+      give "Check the highlighted syntax and add the missing delimiter or 'end'."
+    end
+    if code == "RB002" then
+      give "Declare the name or correct its spelling."
+    end
+    if code == "RB003" then
+      give "Make both operands the same type."
+    end
+    if code == "RB004" then
+      give "Close the string literal with a matching quote."
+    end
+    if code == "RB005" then
+      give "Rename or remove the duplicate declaration."
+    end
+    if code == "RB000" then
+      give "Review the highlighted range and apply the compiler's suggested fix."
+    end
+    give ""
+  end
+
+  to remedy_for(code, message)
+    if type_of(code) == "text" then
+      set bounded_code_text to bounded_text(code, max_code_length())
+      set wanted_code to text.uppercase(text.trim(bounded_code_text))
+      set direct_tip to tip_for_code(wanted_code)
+      if direct_tip != "" then
+        give direct_tip
+      end
+    end
+    set inferred to classify_message(message)
+    set inferred_tip to tip_for_code(inferred)
+    if inferred_tip != "" then
+      give inferred_tip
+    end
+    give "Review the highlighted range and apply the compiler's suggested fix."
+  end
+
+  to infer_code(message)
+    give classify_message(message)
+  end
+
+  to severity_number(value)
+    if type_of(value) != "text" then
+      give 1
+    end
+    set normalized to text.uppercase(text.trim(bounded_text(value, max_code_length())))
+    if normalized == "WARNING" or normalized == "WARN" then
+      give 2
+    end
+    if normalized == "INFORMATION" or normalized == "INFO" then
+      give 3
+    end
+    if normalized == "HINT" then
+      give 4
+    end
+    give 1
+  end
+
+  to line_at(lines, index)
+    if length(lines) == 0 then
+      give ""
+    end
+    if index < 0 then
+      give lines[0]
+    end
+    if index >= length(lines) then
+      give lines[length(lines) - 1]
+    end
+    give lines[index]
+  end
+
+  // Normalize CRLF and lone CR so LSP line/character offsets never include \r.
+  to split_lines(source)
+    if type_of(source) != "text" then
+      give []
+    end
+    set normalized to text.replace(source, "\r\n", "\n")
+    set normalized to text.replace(normalized, "\r", "\n")
+    give text.split(normalized, "\n")
+  end
+
+  to is_finite_number(value)
+    if type_of(value) != "number" then
+      give no
+    end
+    // Arithmetic/comparison on NaN or Infinity can raise in some runtimes.
+    try
+      if value != value then
+        give no
+      end
+      set max_safe to 9007199254740991
+      if value > max_safe then
+        give no
+      end
+      if value < (0 - max_safe) then
+        give no
+      end
+    catch e
+      give no
+    end
+    give yes
+  end
+
+  to char_utf16_units(ch)
+    if length(ch) == 0 then
+      give 0
+    end
+    if length(bytes_from_text(ch)) == 4 then
+      give 2
+    end
+    give 1
+  end
+
+  // LSP 3.17 default position encoding counts UTF-16 code units.
+  to utf16_length(value)
+    if type_of(value) != "text" then
+      give 0
+    end
+    set chars to length(value)
+    set bytes to bytes_from_text(value)
+    if length(bytes) == chars then
+      give chars
+    end
+    set total to 0
+    set index to 0
+    while index < chars
+      set total to total + char_utf16_units(text.slice(value, index, 1))
+      set index to index + 1
+    end
+    give total
+  end
+
+  to utf16_offset(value, char_index)
+    if type_of(value) != "text" then
+      give 0
+    end
+    set chars to length(value)
+    set start to 0
+    if is_finite_number(char_index) == yes then
+      set start to floor(char_index)
+    end
+    if start < 0 then
+      set start to 0
+    end
+    if start > chars then
+      set start to chars
+    end
+    set bytes to bytes_from_text(value)
+    if length(bytes) == chars then
+      give start
+    end
+    set total to 0
+    set index to 0
+    while index < start
+      set total to total + char_utf16_units(text.slice(value, index, 1))
+      set index to index + 1
+    end
+    give total
+  end
+
+  // Precompute UTF-16 prefix offsets once per line so mapping many
+  // diagnostics over the same non-ASCII line is linear instead of quadratic.
+  to utf16_line_index(line_value)
+    if type_of(line_value) != "text" then
+      give { ascii: yes, offsets: [] }
+    end
+    set chars to length(line_value)
+    if length(bytes_from_text(line_value)) == chars then
+      give { ascii: yes, offsets: [] }
+    end
+    set offsets to []
+    append("offsets", 0)
+    set total to 0
+    set index to 0
+    while index < chars
+      set total to total + char_utf16_units(text.slice(line_value, index, 1))
+      append("offsets", total)
+      set index to index + 1
+    end
+    give { ascii: no, offsets: offsets }
+  end
+
+  to build_utf16_line_indices(lines)
+    set indices to []
+    if type_of(lines) != "list" then
+      give indices
+    end
+    for each line in lines
+      append("indices", utf16_line_index(line))
+    end
+    give indices
+  end
+
+  // Fast UTF-16 span conversion for already-sanitized character offsets.
+  to utf16_span_offsets_fast(value, start_index, finish_index)
+    if type_of(value) != "text" then
+      give { start: 0, finish: 0 }
+    end
+    set chars to length(value)
+    if start_index < 0 then
+      set start_index to 0
+    end
+    if start_index > chars then
+      set start_index to chars
+    end
+    if finish_index < start_index then
+      set finish_index to start_index
+    end
+    if finish_index > chars then
+      set finish_index to chars
+    end
+    set bytes to bytes_from_text(value)
+    if length(bytes) == chars then
+      give { start: start_index, finish: finish_index }
+    end
+    set total to 0
+    set start_offset to 0
+    set has_start to no
+    if start_index == 0 then
+      set has_start to yes
+    end
+    set index to 0
+    while index < finish_index
+      if has_start == no and index >= start_index then
+        set start_offset to total
+        set has_start to yes
+      end
+      set total to total + char_utf16_units(text.slice(value, index, 1))
+      set index to index + 1
+    end
+    if has_start == no then
+      set start_offset to total
+    end
+    give { start: start_offset, finish: total }
+  end
+
+  to utf16_span_offsets_indexed(value, line_index_value, start_index, finish_index)
+    if type_of(value) != "text" then
+      give { start: 0, finish: 0 }
+    end
+    set chars to length(value)
+    if type_of(line_index_value) == "record" then
+      try
+        if line_index_value.ascii == yes then
+          set start_value to 0
+          if is_finite_number(start_index) == yes then
+            set start_value to floor(start_index)
+          end
+          set finish_value to start_value
+          if is_finite_number(finish_index) == yes then
+            set finish_value to floor(finish_index)
+          end
+          if start_value < 0 then
+            set start_value to 0
+          end
+          if start_value > chars then
+            set start_value to chars
+          end
+          if finish_value < start_value then
+            set finish_value to start_value
+          end
+          if finish_value > chars then
+            set finish_value to chars
+          end
+          give { start: start_value, finish: finish_value }
+        end
+        if line_index_value.ascii == no then
+          set offsets to line_index_value.offsets
+          if type_of(offsets) == "list" then
+            if length(offsets) > chars then
+              if start_index >= 0 and finish_index >= start_index and finish_index <= chars then
+                give { start: offsets[start_index], finish: offsets[finish_index] }
+              end
+            end
+          end
+        end
+      catch e
+        set line_index_value to nothing
+      end
+    end
+    give utf16_span_offsets_fast(value, start_index, finish_index)
+  end
+
+  // Compute both UTF-16 offsets with a single forward pass over the line.
+  to utf16_span_offsets(value, start_char, finish_char)
+    if type_of(value) != "text" then
+      give { start: 0, finish: 0 }
+    end
+    set chars to length(value)
+    set start_index to 0
+    if is_finite_number(start_char) == yes then
+      set start_index to floor(start_char)
+    end
+    if start_index < 0 then
+      set start_index to 0
+    end
+    if start_index > chars then
+      set start_index to chars
+    end
+    set finish_index to start_index
+    if is_finite_number(finish_char) == yes then
+      set finish_index to floor(finish_char)
+    end
+    if finish_index < start_index then
+      set finish_index to start_index
+    end
+    if finish_index > chars then
+      set finish_index to chars
+    end
+    give utf16_span_offsets_fast(value, start_index, finish_index)
+  end
+
+  to is_token_character(ch)
+    if type_of(ch) != "text" then
+      give no
+    end
+    if length(ch) != 1 then
+      give no
+    end
+    if text.contains(" \t\r\n()[]{}.,;:=#\"'`+-*/%<>!?&|^~@$\\", ch) then
+      give no
+    end
+    give yes
+  end
+
+  to position_from_finite(value)
+    set floored to floor(value)
+    if floored < 1 then
+      give 1
+    end
+    if floored > 1000000000 then
+      give 1000000000
+    end
+    give floored
+  end
+
+  to sanitize_position(value, fallback)
+    if is_finite_number(value) == no then
+      give fallback
+    end
+    set floored to floor(value)
+    if floored < 1 then
+      give 1
+    end
+    if floored > 1000000000 then
+      give 1000000000
+    end
+    give floored
+  end
+
+  to sanitize_length(value, fallback)
+    if is_finite_number(value) == no then
+      give fallback
+    end
+    set floored to floor(value)
+    if floored < 0 then
+      give fallback
+    end
+    if floored > 1000000000 then
+      give 1000000000
+    end
+    give floored
+  end
+
+  to infer_length_from_positions(lines, line_value, column_value)
+    if length(lines) == 0 then
+      give 1
+    end
+    set line_index to line_value - 1
+    if line_index < 0 then
+      set line_index to 0
+    end
+    if line_index >= length(lines) then
+      give 1
+    end
+    set current to lines[line_index]
+    set start to column_value - 1
+    if start < 0 then
+      set start to 0
+    end
+    if start >= length(current) then
+      give 1
+    end
+    set index to start
+    set token_scanned to 0
+    set scanning to yes
+    while scanning == yes
+      if index >= length(current) then
+        set scanning to no
+      else
+        if token_scanned >= max_token_scan() then
+          set scanning to no
+        else
+          set ch to text.slice(current, index, 1)
+          if is_token_character(ch) == yes then
+            set index to index + 1
+            set token_scanned to token_scanned + 1
+          else
+            set scanning to no
+          end
+        end
+      end
+    end
+    if index == start then
+      give 1
+    end
+    give index - start
+  end
+
+  to infer_length_in_lines(lines, line, column)
+    if length(lines) == 0 then
+      give 1
+    end
+    set line_value to sanitize_position(line, 1)
+    set column_value to sanitize_position(column, 1)
+    give infer_length_from_positions(lines, line_value, column_value)
+  end
+
+  to infer_length(source, line, column)
+    set lines to split_lines(source)
+    give infer_length_in_lines(lines, line, column)
+  end
+
+  // Advance over source text starting at a zero-based line/character position.
+  // Newlines count as one character, matching compiler character-span accumulation.
+  to advance_position(lines, line_index, character_index, count)
+    if is_finite_number(line_index) == no then
+      set line_index to 0
+    end
+    if is_finite_number(character_index) == no then
+      set character_index to 0
+    end
+    if is_finite_number(count) == no then
+      set count to 0
+    end
+    set current_line to floor(line_index)
+    if current_line < 0 then
+      set current_line to 0
+    end
+    set current_char to floor(character_index)
+    if current_char < 0 then
+      set current_char to 0
+    end
+    set remaining to floor(count)
+    if remaining < 0 then
+      set remaining to 0
+    end
+    while remaining > 0
+      if current_line >= length(lines) then
+        give { line: current_line, character: current_char }
+      end
+      set current to lines[current_line]
+      set line_length to length(current)
+      if current_char > line_length then
+        set current_char to line_length
+      end
+      set available to line_length - current_char
+      if remaining <= available then
+        give { line: current_line, character: current_char + remaining }
+      end
+      set remaining to remaining - available
+      if remaining > 0 then
+        set remaining to remaining - 1
+        set current_line to current_line + 1
+        set current_char to 0
+      end
+    end
+    give { line: current_line, character: current_char }
+  end
+
+  to empty_range()
+    give {
+      start: { line: 0, character: 0 },
+      finish: { line: 0, character: 0 }
+    }
+  end
+
+  to error_range_from_values_with_indices(line_value, column_value, length_value, lines, line_indices)
+    if type_of(lines) != "list" then
+      give empty_range()
+    end
+    set line_count to length(lines)
+    if line_count == 0 then
+      give empty_range()
+    end
+    set start_line to line_value - 1
+    if start_line < 0 then
+      set start_line to 0
+    end
+    if start_line >= line_count then
+      set start_line to line_count - 1
+    end
+    set current to lines[start_line]
+    set line_length to length(current)
+    set start_char to column_value - 1
+    if start_char < 0 then
+      set start_char to 0
+    end
+    if start_char > line_length then
+      set start_char to line_length
+    end
+    set span to length_value
+    set finish_char to start_char
+    if start_char >= line_length and span == 0 then
+      set finish_char to start_char
+    else
+      set underline to span
+      if underline < 1 then
+        set underline to 1
+      end
+      set available_on_line to line_length - start_char
+      if underline > available_on_line then
+        set underline to available_on_line
+      end
+      if underline < 0 then
+        set underline to 0
+      end
+      set finish_char to start_char + underline
+      if finish_char > line_length then
+        set finish_char to line_length
+      end
+    end
+    set line_index_value to nothing
+    if type_of(line_indices) == "list" then
+      if start_line < length(line_indices) then
+        set line_index_value to line_indices[start_line]
+      end
+    end
+    set offsets to utf16_span_offsets_indexed(current, line_index_value, start_char, finish_char)
+    give {
+      start: { line: start_line, character: offsets.start },
+      finish: { line: start_line, character: offsets.finish }
+    }
+  end
+
+  to error_range_from_values(line_value, column_value, length_value, lines)
+    give error_range_from_values_with_indices(line_value, column_value, length_value, lines, nothing)
+  end
+
+  to error_range_in_lines_with_indices(error, lines, line_indices)
+    if type_of(error) != "record" then
+      give empty_range()
+    end
+    if type_of(lines) != "list" then
+      give empty_range()
+    end
+    if length(lines) == 0 then
+      give empty_range()
+    end
+    set line_value to sanitize_position(error.line, 1)
+    set column_value to sanitize_position(error.column, 1)
+    set span to 0
+    if is_finite_number(error.length) == yes then
+      set span to floor(error.length)
+      if span < 0 then
+        set span to 0
+      end
+      if span > 1000000000 then
+        set span to 1000000000
+      end
+    end
+    give error_range_from_values_with_indices(line_value, column_value, span, lines, line_indices)
+  end
+
+  to error_range_in_lines(error, lines)
+    give error_range_in_lines_with_indices(error, lines, nothing)
+  end
+
+  // Convert a 1-based compiler line/column/length into a 0-based LSP range.
+  // The end position is exclusive and zero-length spans underline one character
+  // unless the position is already at end-of-line. Characters are converted to
+  // UTF-16 code units as required by LSP's default position encoding.
+  to error_range(error, source)
+    set lines to split_lines(source)
+    give error_range_in_lines(error, lines)
+  end
+
+  to is_numeric_value(value)
+    give is_finite_number(value)
+  end
+
+  to is_valid_raw_record(raw)
+    if type_of(raw) != "record" then
+      give no
+    end
+    set message_ok to no
+    try
+      if is_finite_number(raw.line) == no then
+        give no
+      end
+      if is_finite_number(raw.column) == no then
+        give no
+      end
+      if type_of(raw.message) == "text" then
+        set bounded_message_value to bounded_message(raw.message)
+        if length(text.trim(bounded_message_value)) > 0 then
+          set message_ok to yes
+        end
+      end
+    catch e
+      give no
+    end
+    if message_ok == no then
+      give no
+    end
+    give yes
+  end
+
+  to normalize_error_in_lines(raw, lines)
+    set line_value to 1
+    set column_value to 1
+    set message_value to ""
+    set raw_code to nothing
+    set raw_length to nothing
+    set raw_hint to nothing
+    set raw_severity to nothing
+    if type_of(raw) == "record" then
+      try
+        if is_finite_number(raw.line) == yes then
+          set line_value to sanitize_position(raw.line, 1)
+        end
+      catch e
+        set line_value to 1
+      end
+      try
+        if is_finite_number(raw.column) == yes then
+          set column_value to sanitize_position(raw.column, 1)
+        end
+      catch e
+        set column_value to 1
+      end
+      try
+        if type_of(raw.message) == "text" then
+          set message_value to bounded_message(raw.message)
+        end
+      catch e
+        set message_value to ""
+      end
+      try
+        set raw_code to raw.code
+      catch e
+        set raw_code to nothing
+      end
+      try
+        set raw_length to raw.length
+      catch e
+        set raw_length to nothing
+      end
+      try
+        set raw_hint to raw.hint
+      catch e
+        set raw_hint to nothing
+      end
+      try
+        set raw_severity to raw.severity
+      catch e
+        set raw_severity to nothing
+      end
+    end
+    set code_value to ""
+    if type_of(raw_code) == "text" then
+      set trimmed_code to text.trim(bounded_code(raw_code))
+      if trimmed_code != "" then
+        set code_value to trimmed_code
+      end
+    end
+    if code_value == "" then
+      set code_value to infer_code(message_value)
+    end
+    set length_value to 0
+    set length_ok to no
+    if is_finite_number(raw_length) == yes then
+      set floored_length to floor(raw_length)
+      if floored_length >= 0 then
+        if floored_length > 1000000000 then
+          set length_value to 1000000000
+        else
+          set length_value to floored_length
+        end
+        set length_ok to yes
+      end
+    end
+    if length_ok == no then
+      set length_value to infer_length_from_positions(lines, line_value, column_value)
+    end
+    set hint_value to ""
+    if type_of(raw_hint) == "text" then
+      set hint_value to bounded_hint(raw_hint)
+    end
+    set severity_value to "error"
+    if type_of(raw_severity) == "text" then
+      set trimmed_severity to text.trim(bounded_code(raw_severity))
+      if trimmed_severity != "" then
+        set severity_value to trimmed_severity
+      end
+    end
+    give {
+      line: line_value,
+      column: column_value,
+      length: length_value,
+      code: code_value,
+      severity: severity_value,
+      message: message_value,
+      hint: hint_value
+    }
+  end
+
+  to normalize_error(raw, source)
+    set lines to split_lines(source)
+    give normalize_error_in_lines(raw, lines)
+  end
+
+  to safe_message(error)
+    if type_of(error) == "record" then
+      try
+        if type_of(error.message) == "text" then
+          give bounded_message(error.message)
+        end
+      catch e
+        give ""
+      end
+    end
+    give ""
+  end
+
+  to safe_hint(error)
+    if type_of(error) == "record" then
+      try
+        if type_of(error.hint) == "text" then
+          give bounded_hint(error.hint)
+        end
+      catch e
+        give ""
+      end
+    end
+    give ""
+  end
+
+  to safe_code(error)
+    if type_of(error) == "record" then
+      try
+        if type_of(error.code) == "text" then
+          set trimmed to text.trim(bounded_code(error.code))
+          if trimmed != "" then
+            give trimmed
+          end
+        end
+      catch e
+        give "RB000"
+      end
+    end
+    give "RB000"
+  end
+
+  to diagnostic_message(error)
+    set message_value to safe_message(error)
+    set tip to remedy_for(safe_code(error), message_value)
+    set hint_value to safe_hint(error)
+    if hint_value != "" then
+      set tip to hint_value
+    end
+    if tip == "" then
+      give message_value
+    end
+    give message_value + " | remedy: " + tip
+  end
+
+  to remedy_for_error(error)
+    set hint_value to safe_hint(error)
+    if hint_value != "" then
+      give hint_value
+    end
+    give remedy_for(safe_code(error), safe_message(error))
+  end
+
+  to to_diagnostic_in_lines(error, lines)
+    set code_value to safe_code(error)
+    set message_value to safe_message(error)
+    set hint_value to safe_hint(error)
+    set tip to hint_value
+    if tip == "" then
+      set tip to remedy_for(code_value, message_value)
+    end
+    set rendered_message to message_value
+    if tip != "" then
+      set rendered_message to message_value + " | remedy: " + tip
+    end
+    give {
+      range: error_range_in_lines(error, lines),
+      severity: severity_number(error.severity),
+      code: code_value,
+      source: "redblue",
+      message: rendered_message,
+      remedy: tip
+    }
+  end
+
+  to to_diagnostic(error, source)
+    set lines to split_lines(source)
+    set normalized to normalize_error_in_lines(error, lines)
+    give to_diagnostic_in_lines(normalized, lines)
+  end
+
+  // Single-pass raw record -> diagnostic conversion used by the mapping loops.
+  // Returns `nothing` for invalid records so validation and normalization happen
+  // once per record without redundant rescanning.
+  to map_raw_record_indexed(raw, lines, line_indices)
+    if type_of(raw) != "record" then
+      give nothing
+    end
+    set valid to no
+    set line_value to 1
+    set column_value to 1
+    set message_value to ""
+    try
+      if is_finite_number(raw.line) == yes then
+        if is_finite_number(raw.column) == yes then
+          if type_of(raw.message) == "text" then
+            set candidate_message to bounded_message(raw.message)
+            if length(text.trim(candidate_message)) > 0 then
+              set line_value to position_from_finite(raw.line)
+              set column_value to position_from_finite(raw.column)
+              set message_value to candidate_message
+              set valid to yes
+            end
+          end
+        end
+      end
+    catch e
+      set valid to no
+    end
+    if valid == no then
+      give nothing
+    end
+    set code_value to ""
+    try
+      if type_of(raw.code) == "text" then
+        set candidate_code to text.trim(bounded_code(raw.code))
+        if candidate_code != "" then
+          set code_value to candidate_code
+        end
+      end
+    catch e
+      set code_value to ""
+    end
+    if code_value == "" then
+      set code_value to infer_code(message_value)
+    end
+    set length_value to 0
+    set length_ok to no
+    try
+      if is_finite_number(raw.length) == yes then
+        set floored_length to floor(raw.length)
+        if floored_length >= 0 then
+          if floored_length > 1000000000 then
+            set length_value to 1000000000
+          else
+            set length_value to floored_length
+          end
+          set length_ok to yes
+        end
+      end
+    catch e
+      set length_ok to no
+    end
+    if length_ok == no then
+      set length_value to infer_length_from_positions(lines, line_value, column_value)
+    end
+    set hint_value to ""
+    try
+      if type_of(raw.hint) == "text" then
+        set hint_value to bounded_hint(raw.hint)
+      end
+    catch e
+      set hint_value to ""
+    end
+    set severity_value to 1
+    try
+      if type_of(raw.severity) == "text" then
+        set severity_value to severity_number(bounded_code(raw.severity))
+      end
+    catch e
+      set severity_value to 1
+    end
+    set tip to hint_value
+    if tip == "" then
+      set tip to remedy_for(code_value, message_value)
+    end
+    set rendered_message to message_value
+    if tip != "" then
+      set rendered_message to message_value + " | remedy: " + tip
+    end
+    give {
+      range: error_range_from_values_with_indices(line_value, column_value, length_value, lines, line_indices),
+      severity: severity_value,
+      code: code_value,
+      source: "redblue",
+      message: rendered_message,
+      remedy: tip
+    }
+  end
+
+  to map_raw_record(raw, lines)
+    give map_raw_record_indexed(raw, lines, nothing)
+  end
+
+  // Map a list of structured compiler errors to LSP Diagnostic records.
+  to map_compiler_errors(errors, source)
+    if type_of(errors) != "list" then
+      give []
+    end
+    set lines to split_lines(source)
+    set line_indices to build_utf16_line_indices(lines)
+    set diagnostics to []
+    set records_scanned to 0
+    for each error in errors
+      if length(diagnostics) >= max_diagnostics() then
+        break
+      end
+      if records_scanned >= max_records_scanned() then
+        break
+      end
+      set records_scanned to records_scanned + 1
+      set diagnostic to map_raw_record_indexed(error, lines, line_indices)
+      if diagnostic != nothing then
+        append("diagnostics", diagnostic)
+      end
+    end
+    give diagnostics
+  end
+
+  // Map raw `rb diagnostics` records, which may omit code/length/hint fields.
+  to map_raw_diagnostics(raw_errors, source)
+    if type_of(raw_errors) != "list" then
+      give []
+    end
+    set lines to split_lines(source)
+    set line_indices to build_utf16_line_indices(lines)
+    set diagnostics to []
+    set records_scanned to 0
+    for each raw in raw_errors
+      if length(diagnostics) >= max_diagnostics() then
+        break
+      end
+      if records_scanned >= max_records_scanned() then
+        break
+      end
+      set records_scanned to records_scanned + 1
+      set diagnostic to map_raw_record_indexed(raw, lines, line_indices)
+      if diagnostic != nothing then
+        append("diagnostics", diagnostic)
+      end
+    end
+    give diagnostics
+  end
+
+  // Single bounded structural pass over JSON text. `require_closed` additionally
+  // rejects unterminated strings and unbalanced brackets before native parsing.
+  to json_structure_scan(json_text, require_closed)
+    if type_of(json_text) != "text" then
+      give no
+    end
+    set scan_limit to length(json_text)
+    if scan_limit > max_json_input() then
+      give no
+    end
+    set depth to 0
+    set in_string to no
+    set escaping to no
+    set index to 0
+    while index < scan_limit
+      set ch to text.slice(json_text, index, 1)
+      if in_string == yes then
+        if escaping == yes then
+          set escaping to no
+        else
+          if ch == "\\" then
+            set escaping to yes
+          else
+            if ch == "\"" then
+              set in_string to no
+            end
+          end
+        end
+      else
+        if ch == "\"" then
+          set in_string to yes
+        else
+          if ch == "{" or ch == "[" then
+            set depth to depth + 1
+            if depth > max_json_depth() then
+              give no
+            end
+          end
+          if ch == "}" or ch == "]" then
+            if depth == 0 then
+              give no
+            end
+            set depth to depth - 1
+          end
+        end
+      end
+      set index to index + 1
+    end
+    if require_closed == yes then
+      if in_string == yes then
+        give no
+      end
+      if depth != 0 then
+        give no
+      end
+    end
+    give yes
+  end
+
+  // Reject pathologically nested JSON before handing it to the parser.
+  to json_structure_within_depth(json_text)
+    give json_structure_scan(json_text, no)
+  end
+
+  // Full structural gate (depth + balanced brackets + terminated strings).
+  to json_structure_balanced(json_text)
+    give json_structure_scan(json_text, yes)
+  end
+
+  // Parse the JSON emitted by `rb diagnostics <file>` and map it to LSP diagnostics.
+  to diagnostics_from_json(json_text, source)
+    if type_of(json_text) != "text" then
+      give []
+    end
+    if length(json_text) > max_json_input() then
+      give []
+    end
+    if json_structure_balanced(json_text) == no then
+      give []
+    end
+    set parsed to nothing
+    set parse_ok to yes
+    try
+      set parsed to json_parse(json_text)
+    catch parse_error
+      set parse_ok to no
+    end
+    if parse_ok == no then
+      give []
+    end
+    if type_of(parsed) != "list" then
+      give []
+    end
+    give map_raw_diagnostics(parsed, source)
+  end
+
+  to valid_version(version)
+    if is_finite_number(version) == no then
+      give nothing
+    end
+    set floored to floor(version)
+    if floored < 0 then
+      give nothing
+    end
+    if floored > 1000000000 then
+      give nothing
+    end
+    give floored
+  end
+
+  to publish_params(uri, errors, source, version)
+    set diagnostics to map_compiler_errors(errors, source)
+    set safe_uri_value to sanitize_uri(uri)
+    set document_version to valid_version(version)
+    if document_version == nothing then
+      give {
+        uri: safe_uri_value,
+        diagnostics: diagnostics
+      }
+    end
+    give {
+      uri: safe_uri_value,
+      version: document_version,
+      diagnostics: diagnostics
+    }
+  end
+
+  to publish_notification(uri, errors, source, version)
+    set document_version to valid_version(version)
+    if document_version == nothing then
+      give {
+        jsonrpc: "2.0",
+        method: "textDocument/publishDiagnostics",
+        params: publish_params(uri, errors, source, nothing)
+      }
+    end
+    give {
+      jsonrpc: "2.0",
+      method: "textDocument/publishDiagnostics",
+      params: publish_params(uri, errors, source, document_version)
+    }
+  end
+
+  // LSP uinteger positions are unsigned 32-bit values (0 .. 2^31-1 in JSON-RPC).
+  to max_lsp_coordinate()
+    give 2147483647
+  end
+
+  // Exact LSP JSON serialization. Internal Range uses `finish`; LSP requires `"end"`.
+  to position_json(position)
+    set line_value to 0
+    set character_value to 0
+    if type_of(position) == "record" then
+      try
+        if is_finite_number(position.line) == yes then
+          set line_value to floor(position.line)
+          if line_value < 0 then
+            set line_value to 0
+          end
+          if line_value > max_lsp_coordinate() then
+            set line_value to max_lsp_coordinate()
+          end
+        end
+      catch e
+        set line_value to 0
+      end
+      try
+        if is_finite_number(position.character) == yes then
+          set character_value to floor(position.character)
+          if character_value < 0 then
+            set character_value to 0
+          end
+          if character_value > max_lsp_coordinate() then
+            set character_value to max_lsp_coordinate()
+          end
+        end
+      catch e
+        set character_value to 0
+      end
+    end
+    give "{\"line\":" + to_text(line_value) + ",\"character\":" + to_text(character_value) + "}"
+  end
+
+  to range_json(range_value)
+    set start_value to { line: 0, character: 0 }
+    set finish_value to { line: 0, character: 0 }
+    if type_of(range_value) == "record" then
+      try
+        if type_of(range_value.start) == "record" then
+          set start_value to range_value.start
+        end
+      catch e
+        set start_value to { line: 0, character: 0 }
+      end
+      try
+        if type_of(range_value.finish) == "record" then
+          set finish_value to range_value.finish
+        end
+      catch e
+        set finish_value to { line: 0, character: 0 }
+      end
+    end
+    give "{\"start\":" + position_json(start_value) + ",\"end\":" + position_json(finish_value) + "}"
+  end
+
+  to diagnostic_json(diagnostic)
+    set remedy_value to ""
+    if type_of(diagnostic) == "record" then
+      if type_of(diagnostic.remedy) == "text" then
+        set remedy_value to bounded_hint(diagnostic.remedy)
+      end
+    end
+    set message_value to ""
+    if type_of(diagnostic) == "record" then
+      if type_of(diagnostic.message) == "text" then
+        set message_value to bounded_message(diagnostic.message)
+      end
+    end
+    set code_value to "RB000"
+    set source_value to "redblue"
+    set severity_value to 1
+    set range_value to empty_range()
+    if type_of(diagnostic) == "record" then
+      if type_of(diagnostic.code) == "text" then
+        set code_value to bounded_code(diagnostic.code)
+      end
+      if type_of(diagnostic.source) == "text" then
+        set source_value to bounded_text(diagnostic.source, max_code_length())
+      end
+      if is_finite_number(diagnostic.severity) == yes then
+        set severity_value to floor(diagnostic.severity)
+        if severity_value < 1 then
+          set severity_value to 1
+        end
+        if severity_value > 4 then
+          set severity_value to 4
+        end
+      end
+      if type_of(diagnostic.range) == "record" then
+        set range_value to diagnostic.range
+      end
+    end
+    set output to "{\"range\":" + range_json(range_value)
+    set output to output + ",\"severity\":" + to_text(severity_value)
+    set output to output + ",\"code\":" + json_stringify(code_value)
+    set output to output + ",\"source\":" + json_stringify(source_value)
+    set output to output + ",\"message\":" + json_stringify(message_value)
+    set output to output + ",\"remedy\":" + json_stringify(remedy_value)
+    set output to output + ",\"data\":{\"remedy\":" + json_stringify(remedy_value) + "}}"
+    give output
+  end
+
+  to diagnostics_array_json(diagnostics)
+    if type_of(diagnostics) != "list" then
+      give "[]"
+    end
+    set parts to []
+    set index to 0
+    for each diagnostic in diagnostics
+      if index >= max_diagnostics() then
+        break
+      end
+      append("parts", diagnostic_json(diagnostic))
+      set index to index + 1
+    end
+    give "[" + join(parts, ",") + "]"
+  end
+
+  to publish_params_json(uri, diagnostics, version)
+    set output to "{\"uri\":" + json_stringify(sanitize_uri(uri))
+    set document_version to valid_version(version)
+    if document_version != nothing then
+      set output to output + ",\"version\":" + to_text(document_version)
+    end
+    set output to output + ",\"diagnostics\":" + diagnostics_array_json(diagnostics) + "}"
+    give output
+  end
+
+  to publish_notification_json(uri, errors, source, version)
+    set diagnostics to map_compiler_errors(errors, source)
+    set document_version to valid_version(version)
+    set output to "{\"jsonrpc\":\"2.0\",\"method\":\"textDocument/publishDiagnostics\",\"params\":"
+    set output to output + publish_params_json(uri, diagnostics, document_version) + "}"
+    give output
+  end
+
+  to publish_raw_json(uri, diagnostics_json_text, source, version)
+    set diagnostics to diagnostics_from_json(diagnostics_json_text, source)
+    set document_version to valid_version(version)
+    set output to "{\"jsonrpc\":\"2.0\",\"method\":\"textDocument/publishDiagnostics\",\"params\":"
+    set output to output + publish_params_json(uri, diagnostics, document_version) + "}"
+    give output
+  end
+
+  export all
+end

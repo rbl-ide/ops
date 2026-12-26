@@ -1,0 +1,61 @@
+ROUND=2
+[0m⚙ [0mexecute {"code":"const a = await tools.read({path:\"modules/rb_lsp_diag.rbl\", offset:500, limit:1500});\nconst b = await tools.read({path:\"tests/rb-lsp-diag_test.rbl\", offset:1, limit:900});\nreturn JSON.stringify(a)+\"\\n---TESTS---\\n\"+JSON.stringify(b);"} 
+> reviewer · deepseek-v4.1-flash-free
+[0m⚙ [0mexecute {"code":"const pats = [\"to is_finite_number\",\"to is_numeric_value\",\"to contains_word\",\"to classify_message\",\"to remedy_for\",\"to utf16_offset\",\"to utf16_length\",\"to error_range_in_lines\",\"to map_compiler_errors\",\"to map_raw_diagnostics\",\"to diagnostics_from_json\",\"to publish_params_json\",\"to publish_notification_json\",\"to diagnostic_json\",\"to is_valid_raw_record\",\"to infer_length_in_lines\",\"to severity_number\",\"to valid_version\"];\nconst mod = await tools.read({path:\"modules/rb_lsp_diag.rbl\",limit:1200});\nconst lines = mod.content.split(\"\\n\");\nconst found = {};\nfor (const p of pats) { for (let i=0;i<lines.length;i++) if (lines[i].includes(p)) (found[p]??=[]).push((i+1)+\":\"+lines[i].trim()); }\nconst tests = await tools.read({path:\"tests/rb-lsp-diag_test.rbl\",limit:1200});\nconst tl = tests.content.split(\"\\n\");\nconst tfound = [];\nfor (let i=0;i<tl.length;i++) if (/_test\\b|bounded diagnostic count|synthetic check|length\\(mapped\\) >=|version|json_parse\\(/.test(tl[i])) tfound.push((i+1)+\":\"+tl[i].trim());\nreturn JSON.stringify({found, totalModuleLines:lines.length, totalTestLines:tl.length, testHighlights:tfound.slice(0,120)});"} 
+> reviewer · deepseek-v4.1-flash-free
+[0m⚙ [0mexecute {"code":"const r=await tools.read({path:\"modules/rb_lsp_diag.rbl\",limit:1019});\nconst L=r.content.split(\"\\n\");\nfunction show(a,b){let o=\"\";for(let i=a;i<=b&&i<=L.length;i++)o+=i+\": \"+L[i-1]+\"\\n\";return o;}\nreturn show(1,20)+\"\\n---\\n\"+show(68,95)+\"\\n---\\n\"+show(128,166)+\"\\n---\\n\"+show(238,285)+\"\\n---\\n\"+show(543,570)+\"\\n---\\n\"+show(730,822)+\"\\n---\\n\"+show(985,1019);"} 
+> reviewer · deepseek-v4.1-flash-free
+[0m⚙ [0mexecute {"code":"const r=await tools.read({path:\"modules/rb_lsp_diag.rbl\",limit:130});\nconst L=r.content.split(\"\\n\");let o=\"\";for(let i=45;i<=127;i++)o+=i+\": \"+L[i-1]+\"\\n\";\nconst t=await tools.read({path:\"tests/rb-lsp-diag_test.rbl\",limit:1075});\nconst T=t.content.split(\"\\n\");let s=\"\";for(const [a,b] of [[700,722],[795,830]]){for(let i=a;i<=b;i++)s+=i+\": \"+T[i-1]+\"\\n\";s+=\"---\\n\";}\nreturn o+\"\\nTESTS\\n\"+s;"} 
+> reviewer · deepseek-v4.1-flash-free
+[BLOCKER] Algorithmic DoS via repeated full-message classification per diagnostic.
+`contains_word()` scans up to `max_message_scan()` characters with a per-character `text.slice` allocation (`modules/rb_lsp_diag.rbl:80-84`, `modules/rb_lsp_diag.rbl:91-115`). `classify_message()` tests up to 17 tokens (`modules/rb_lsp_diag.rbl:128-143`). Each valid diagnostic triggers classification multiple times through `normalize_error_in_lines`/`remedy_for`/`diagnostic_message`/`remedy_for_error` (`modules/rb_lsp_diag.rbl:147-162`, `modules/rb_lsp_diag.rbl:734-750`, `modules/rb_lsp_diag.rbl:760-793`). With 10,000 diagnostics × 4 KiB messages this becomes billions of slice/char operations. Cap total inspected message bytes and compute classification/remedy once per record; do not rescan the same message 3+ times.
+
+[BLOCKER] Per-diagnostic UTF-16 rescanning is quadratic/unbounded in source length.
+`utf16_offset()` loops character-by-character over the prefix on every call (`modules/rb_lsp_diag.rbl:256-282`), and `error_range_in_lines()` calls it twice per diagnostic (`modules/rb_lsp_diag.rbl:489-526`). `utf16_length()` repeats the same full-line scan (`modules/rb_lsp_diag.rbl:238-254`). A long non-ASCII line with many diagnostics gives O(line_length × diagnostics) work. Precompute UTF-16 prefix offsets once per line or enforce a source/line scan bound.
+
+[MAJOR] JSON parser depth/stack DoS remains despite size cap.
+`diagnostics_from_json()` bounds only input byte length, then calls `json_parse(json_text)` inside `try` (`modules/rb_lsp_diag.rbl:798-818`). A 1 MiB deeply nested payload (`[[[[...`) can exhaust native/parser stack before catchable errors; add a pre-parse nesting/structural bound or require a core depth limit.
+
+[MAJOR] Truncation silently misclassifies adversarial messages and right-boundary matches are dropped.
+`contains_word()` truncates the message at 4096 characters (`modules/rb_lsp_diag.rbl:78-87`) so a 4096-char prefix hides later tokens, and a token ending exactly at the truncation boundary is always rejected by `after_index < original_length` (`modules/rb_lsp_diag.rbl:99-108`). Token precedence also misclassifies overlapping messages such as `"missing end of string"` as RB001 before RB004 (`modules/rb_lsp_diag.rbl:129-142`). Define explicit severity/precedence rules and explicitly reject/truncate with a documented marker instead of silently changing remedies.
+
+[MAJOR] Loop caps do not bound work for invalid records, and payload fields are unbounded.
+The `max_diagnostics` checks only stop after accumulating valid diagnostics (`modules/rb_lsp_diag.rbl:766-773`, `modules/rb_lsp_diag.rbl:785-792`), so millions of invalid entries still loop to completion. `is_valid_raw_record()` also calls `text.trim(raw.message)` on unbounded text before any length cap (`modules/rb_lsp_diag.rbl:553-567`), and raw `message`/`hint`/`code` are otherwise uncapped. Bound total input record inspection and per-field message/hint/code lengths.
+
+[MAJOR] `uri` is never type-checked or bounded before JSON serialization.
+`publish_params_json()` concatenates `json_stringify(uri)` directly (`modules/rb_lsp_diag.rbl:992-999`), while `publish_params()`/`publish_notification()` also accept arbitrary URI values. A nil/object/non-text URI can throw or emit a protocol-invalid payload. Validate `type_of(uri) == "text"` and cap length; reject or normalize consistently.
+
+[MAJOR] Fake/vacuous cap test.
+`tests/rb-lsp-diag_test.rbl:800-819` claims to verify the oversized-diagnostic cap, but only builds 120 records and line 816-818 merely asserts `max_diagnostics() >= 100`. Replace with an actual `max_diagnostics()+N` payload and assert exact output count plus bounded work. Also tighten the loose `length(mapped) >= 2` assertion at `tests/rb-lsp-diag_test.rbl:712-714`, which can mask dropped or duplicated diagnostics.
+
+[MINOR] Exported `is_numeric_value()` accepts `Infinity` because it checks only NaN (`modules/rb_lsp_diag.rbl:543-550`); it is inconsistent with safe `is_finite_number()` and is a trap for future callers. Exported `is_word_character()` also only recognizes uppercase ASCII letters (`modules/rb_lsp_diag.rbl:52-66`), relying on internal uppercasing.
+
+NEEDS_MORE_SLICES: Add streaming/bounded classification and UTF-16 offset indexing, depth-limited JSON parsing, uniform field/URI validation, and adversarial tests that actually exercise caps and pathological inputs.
+timestamp=2026-12-26T02:08:53.025Z level=INFO run=1ef94309 message="Sent HTTP response" http.span=116199 role=server http.method=GET http.url=/api/event http.status=200
+timestamp=2026-12-26T02:08:53.033Z level=INFO run=1ef94309 message="shutdown started" signal=SIGTERM role=cli
+timestamp=2026-12-26T02:08:53.034Z level=INFO run=1ef94309 message="watcher stopped" path=/home/runner/work/ops/ops/target-repo/.git/HEAD type=file http.span=116325 role=server
+timestamp=2026-12-26T02:08:53.036Z level=INFO run=1ef94309 message="watcher stopped" path=/home/runner/.config/opencode/skill type=file role=server
+timestamp=2026-12-26T02:08:53.036Z level=INFO run=1ef94309 message="watcher stopped" path=/home/runner/.config/opencode/skills type=file role=server
+timestamp=2026-12-26T02:08:53.036Z level=INFO run=1ef94309 message="watcher stopped" path=/home/runner/.opencode/skill type=file role=server
+timestamp=2026-12-26T02:08:53.036Z level=INFO run=1ef94309 message="watcher stopped" path=/home/runner/.opencode/skills type=file role=server
+timestamp=2026-12-26T02:08:53.038Z level=INFO run=1ef94309 message="watcher stopped" path=/home/runner/CLAUDE.md type=file role=server
+timestamp=2026-12-26T02:08:53.038Z level=INFO run=1ef94309 message="watcher stopped" path=/home/runner/AGENTS.md type=file role=server
+timestamp=2026-12-26T02:08:53.039Z level=INFO run=1ef94309 message="watcher stopped" path=/home/runner/work/CLAUDE.md type=file role=server
+timestamp=2026-12-26T02:08:53.039Z level=INFO run=1ef94309 message="watcher stopped" path=/home/runner/work/AGENTS.md type=file role=server
+timestamp=2026-12-26T02:08:53.039Z level=INFO run=1ef94309 message="watcher stopped" path=/home/runner/work/ops/CLAUDE.md type=file role=server
+timestamp=2026-12-26T02:08:53.039Z level=INFO run=1ef94309 message="watcher stopped" path=/home/runner/work/ops/AGENTS.md type=file role=server
+timestamp=2026-12-26T02:08:53.039Z level=INFO run=1ef94309 message="watcher stopped" path=/home/runner/work/ops/ops/CLAUDE.md type=file role=server
+timestamp=2026-12-26T02:08:53.039Z level=INFO run=1ef94309 message="watcher stopped" path=/home/runner/work/ops/ops/AGENTS.md type=file role=server
+timestamp=2026-12-26T02:08:53.039Z level=INFO run=1ef94309 message="watcher stopped" path=/home/runner/work/ops/ops/target-repo/CLAUDE.md type=file role=server
+timestamp=2026-12-26T02:08:53.040Z level=INFO run=1ef94309 message="watcher stopped" path=/home/runner/work/ops/ops/target-repo/AGENTS.md type=file role=server
+timestamp=2026-12-26T02:08:53.040Z level=INFO run=1ef94309 message="watcher stopped" path=/home/runner/.config/opencode/AGENTS.md type=file role=server
+timestamp=2026-12-26T02:08:53.052Z level=INFO run=1ef94309 message="watcher stopped" path=/etc type=entries http.span=116343 role=server
+timestamp=2026-12-26T02:08:53.052Z level=INFO run=1ef94309 message="watcher stopped" path=/ type=entries http.span=116343 role=server
+timestamp=2026-12-26T02:08:53.052Z level=INFO run=1ef94309 message="watcher stopped" path=/home type=entries http.span=116343 role=server
+timestamp=2026-12-26T02:08:53.052Z level=INFO run=1ef94309 message="watcher stopped" path=/home/runner type=entries http.span=116343 role=server
+timestamp=2026-12-26T02:08:53.052Z level=INFO run=1ef94309 message="watcher stopped" path=/home/runner/work type=entries http.span=116343 role=server
+timestamp=2026-12-26T02:08:53.052Z level=INFO run=1ef94309 message="watcher stopped" path=/home/runner/work/ops type=entries http.span=116343 role=server
+timestamp=2026-12-26T02:08:53.052Z level=INFO run=1ef94309 message="watcher stopped" path=/home/runner/work/ops/ops type=entries http.span=116343 role=server
+timestamp=2026-12-26T02:08:53.052Z level=INFO run=1ef94309 message="watcher stopped" path=/home/runner/work/ops/ops/target-repo type=entries http.span=116343 role=server
+timestamp=2026-12-26T02:08:53.052Z level=INFO run=1ef94309 message="watcher stopped" path=/home/runner/.config/opencode type=directory http.span=116343 role=server
+timestamp=2026-12-26T02:08:53.053Z level=INFO run=1ef94309 message="watcher stopped" path=/home/runner/.opencode type=directory http.span=116344 role=server

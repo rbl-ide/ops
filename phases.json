@@ -3,7 +3,7 @@
   "target": "authorss81/rb-ide",
   "locked": false,
   "lock_reason": "Milestone 1.5 lock active. Initiated once rb-pkg manifest stabilizes and rb-apps ships first 3 dogfooding apps.",
-  "pending": 5,
+  "pending": 4,
   "completed": 0,
   "phases": [
     {
@@ -30,11 +30,13 @@
       "id": "ide-003",
       "component": "textmate",
       "title": "Redblue TextMate grammar: English keyword highlighting, string interpolation, comments",
-      "status": "pending",
+      "status": "in_progress",
       "timeout_min": 90,
       "attempts": 1,
       "deferred_attempts": 580,
-      "reopened_count": 0
+      "reopened_count": 0,
+      "claimed_by": "worker-3",
+      "claimed_at": "2026-12-26T09:02:46Z"
     },
     {
       "id": "ide-004",

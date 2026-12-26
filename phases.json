@@ -3,7 +3,7 @@
   "target": "authorss81/rb-ide",
   "locked": false,
   "lock_reason": "Milestone 1.5 lock active. Initiated once rb-pkg manifest stabilizes and rb-apps ships first 3 dogfooding apps.",
-  "pending": 4,
+  "pending": 5,
   "completed": 0,
   "phases": [
     {
@@ -20,13 +20,11 @@
       "id": "ide-002",
       "component": "rb-lsp-diag",
       "title": "Compiler error mapping to LSP PublishDiagnostics with range underline and remedy tips",
-      "status": "in_progress",
+      "status": "pending",
       "timeout_min": 120,
       "attempts": 0,
-      "deferred_attempts": 674,
-      "reopened_count": 0,
-      "claimed_by": "worker-2",
-      "claimed_at": "2026-12-26T12:34:43Z"
+      "deferred_attempts": 675,
+      "reopened_count": 0
     },
     {
       "id": "ide-003",

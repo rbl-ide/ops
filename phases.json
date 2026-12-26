@@ -3,7 +3,7 @@
   "target": "authorss81/rb-ide",
   "locked": false,
   "lock_reason": "Milestone 1.5 lock active. Initiated once rb-pkg manifest stabilizes and rb-apps ships first 3 dogfooding apps.",
-  "pending": 5,
+  "pending": 4,
   "completed": 0,
   "phases": [
     {
@@ -40,11 +40,13 @@
       "id": "ide-004",
       "component": "vscode-client",
       "title": "VS Code extension client: server lifecycle management, auto-formatting on save",
-      "status": "pending",
+      "status": "in_progress",
       "timeout_min": 120,
       "attempts": 1,
       "deferred_attempts": 546,
-      "reopened_count": 0
+      "reopened_count": 0,
+      "claimed_by": "worker-4",
+      "claimed_at": "2026-12-26T10:41:23Z"
     },
     {
       "id": "ide-005",
